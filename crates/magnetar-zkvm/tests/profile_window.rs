@@ -138,7 +138,7 @@ fn profile_window_erc20_shape() {
     println!(
         "with_mask_window construction (materialize + pass), best of 3: {:?}  => pass alone ≈ {:?}",
         best,
-        best - t_eq_full
+        best.saturating_sub(t_eq_full)
     );
 
     // Rounds through the whole protocol (warm path).

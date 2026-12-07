@@ -680,7 +680,16 @@ impl<'a> LocalDischarge<'a> {
                         continue;
                     }
                     let base = (p << wb) + ((bw >> fw) << fw);
-                    axpy_run(&mut acc[base..base + npat], eq, sp, npat);
+                    // The fused kernel consumes only whole SIMD lanes
+                    // (and none at all on the scalar backend); the scalar
+                    // tail completes the block — without it the identity
+                    // groups' contributions silently vanish whenever the
+                    // measured dispatch picks Scalar (or `npat` is not a
+                    // lane multiple), corrupting every post-window round.
+                    let done = axpy_run(&mut acc[base..base + npat], eq, sp, npat);
+                    for k in done..npat {
+                        acc[base + k] += mul(eq[k], sp);
+                    }
                 }
             }
         });

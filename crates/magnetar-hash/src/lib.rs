@@ -360,11 +360,46 @@ impl Transcript {
     /// Prover-side grinding: find the least passing nonce and absorb it.
     /// The accepted nonce enters the transcript, so every later draw is
     /// bound to it; the verifier mirrors this exactly. Returns the nonce.
+    ///
+    /// The probe's byte stream splits into a FIXED prefix (the duplex
+    /// state, the "pow" tag, and the label — serialized once) and the
+    /// 8-byte nonce tail. The grind absorbs the prefix into the Keccak
+    /// state once and CLONES the hasher per candidate (BEEP's `grind_vec`
+    /// buffer discipline): no per-candidate serialization, allocation,
+    /// or re-absorption of the prefix — byte-identical probes at a
+    /// fraction of the per-hash cost.
     pub fn grind_pow(&mut self, label: &str, threshold: u64) -> u64 {
         let mut nonce = 0u64;
         if threshold != u64::MAX {
-            while self.pow_probe(label, nonce) >= threshold {
-                nonce = nonce.checked_add(1).expect("pow nonce space exhausted");
+            // The exact `sha3_domain([state, "pow", label, nonce])` byte
+            // stream, split at the nonce boundary.
+            let mut prefix = Vec::with_capacity(8 + 3 * 8 + DIGEST + 3 + label.len() + 8);
+            prefix.extend_from_slice(&4u64.to_le_bytes()); // nparts
+            for p in [&self.state[..], b"pow" as &[u8], label.as_bytes()] {
+                prefix.extend_from_slice(&(p.len() as u64).to_le_bytes());
+                prefix.extend_from_slice(p);
+            }
+            prefix.extend_from_slice(&8u64.to_le_bytes()); // the nonce part's length
+            debug_assert_eq!(prefix.len() + 8, {
+                let mut full = Vec::new();
+                serialize_parts(
+                    &[&self.state, b"pow", label.as_bytes(), &nonce.to_le_bytes()],
+                    &mut full,
+                );
+                full.len()
+            });
+            let mut base = Sha3_256::new();
+            base.update(&prefix);
+            loop {
+                let mut cand = base.clone();
+                cand.update(&nonce.to_le_bytes());
+                let d: [u8; DIGEST] = cand.finalize().into();
+                if u64::from_le_bytes(d[0..8].try_into().unwrap()) < threshold {
+                    break;
+                }
+                nonce = nonce
+                    .checked_add(1)
+                    .expect("pow nonce space exhausted");
             }
         }
         self.absorb_u64(label, nonce);

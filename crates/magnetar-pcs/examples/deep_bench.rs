@@ -46,6 +46,9 @@ fn proof_size(p: &RingProof) -> usize {
     sz + 8
 }
 
+/// The profiled rate (the FastChunk default is k = 1).
+const DEEP_BENCH_K: usize = 1;
+
 fn run(n: usize, deep: DeepParams, label: &str) {
     use rand::RngExt;
     let mut rng = rand::rng();
@@ -67,7 +70,7 @@ fn run(n: usize, deep: DeepParams, label: &str) {
         }
     }
     let params = PcsParams {
-        k: 2,
+        k: DEEP_BENCH_K,
         queries: 10,
         deep,
         domain: format!("bench-ring-{label}"),
@@ -93,8 +96,9 @@ fn main() {
         .nth(1)
         .and_then(|v| v.parse().ok())
         .unwrap_or(14);
-    println!("== The BEEP layer on the monolithic ring switch (k=2, q=10) ==\n");
-    let (ladder, lines) = magnetar_pcs::deep_ladder(2, n, 128.0).expect("ladder");
+    println!("== The BEEP layer on the monolithic ring switch (k={DEEP_BENCH_K}, q=10) ==\n");
+    let (ladder, lines) =
+        magnetar_pcs::deep_ladder(DEEP_BENCH_K, n, DeepParams::default().target_bits).expect("ladder");
     let line = &lines[0];
     println!(
         "ladder: m={} threshold=2^{:.1} fold-grind={} bits (sample {:.0} bits, post-grind fold {:.0} bits, ~{:.0} hashes/round)\n",

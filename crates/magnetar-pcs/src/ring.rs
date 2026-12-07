@@ -255,16 +255,23 @@ pub fn prove_ring_switch(
     let mut challenges = Vec::with_capacity(n);
     // ---- 3b. The BEEP layer's state: one DEEP chain on the main
     //     codeword's fold chain, bound out-of-domain before round 0.
-    let deep_on = params.deep.is_on();
+    //     The schedule is the LADDER's least-work selection for this
+    //     geometry (the verifier derives the same from the public
+    //     `k`/`n`), not the hand-set defaults: the m DEEP samples make
+    //     the sampling error fall exponentially, so the least-work point
+    //     trades a sample or two for a large cut in the per-round
+    //     proof-of-work grinding.
+    let deep = params.deep.derive_for(params.k, n);
+    let deep_on = deep.is_on();
     let mut chain = deep_on.then(|| DeepChain::new(main_codeword.values.len()));
     let mut deep_proof = if deep_on {
         let mut dlp = DeepLayerProof::default();
-        if params.deep.bind_points > 0 {
+        if deep.bind_points > 0 {
             let (answers, _zetas, nonce) = chain.as_mut().unwrap().bind(
                 t,
                 &main_codeword.values,
-                params.deep.bind_points,
-                params.deep.bind_grind,
+                deep.bind_points,
+                deep.bind_grind,
                 "ring",
             );
             dlp.bind_answers = vec![answers];
@@ -294,8 +301,8 @@ pub fn prove_ring_switch(
             let (answers, dmsg, r, _zetas, nonce) = ch.round(
                 t,
                 &cw.values,
-                params.deep.samples,
-                params.deep.fold_grind,
+                deep.samples,
+                deep.fold_grind,
                 "ring",
             );
             deep_proof.rounds.push(vec![dmsg]);
@@ -330,7 +337,7 @@ pub fn prove_ring_switch(
     // Correlated queries (level 0 opens against the commitment's tree),
     // drawn behind the query-grind proof of work when the DEEP layer is on.
     let query_nonce = if deep_on {
-        t.grind_pow("ring-query-pow", params.deep.query_grind.threshold())
+        t.grind_pow("ring-query-pow", deep.query_grind.threshold())
     } else {
         0
     };
@@ -482,8 +489,11 @@ pub fn verify_ring_switch(
     }];
     let mut verifier = SumcheckVerifier::new(n, sigma, &public, terms, BindOrder::Increasing);
     let mut challenges = Vec::with_capacity(n);
-    // The BEEP layer's mirror (one DEEP chain on the main codeword).
-    let deep_on = params.deep.is_on();
+    // The BEEP layer's mirror (one DEEP chain on the main codeword). The
+    // schedule is the ladder's least-work derivation — identical to the
+    // prover's from the same public geometry.
+    let deep = params.deep.derive_for(params.k, n);
+    let deep_on = deep.is_on();
     if deep_on != proof.deep.is_some() {
         return Err("ring: deep layer presence mismatch");
     }
@@ -497,7 +507,7 @@ pub fn verify_ring_switch(
                 t,
                 &dp.bind_answers[0],
                 dp.bind_nonce,
-                params.deep.bind_grind,
+                deep.bind_grind,
                 "ring",
             ) {
                 return Err("ring: deep bind nonce invalid");
@@ -525,7 +535,7 @@ pub fn verify_ring_switch(
                 .and_then(|m| m.first().copied())
                 .ok_or("ring: deep round message missing")?;
             let nonce = dp.nonces.get(i).copied().unwrap_or(0);
-            let (r, _zetas) = dv.round(t, dmsg, answers, nonce, params.deep.fold_grind, "ring")?;
+            let (r, _zetas) = dv.round(t, dmsg, answers, nonce, deep.fold_grind, "ring")?;
             r
         } else {
             t.challenge_field("ring-eval")
@@ -545,7 +555,7 @@ pub fn verify_ring_switch(
         if !t.verify_pow(
             "ring-query-pow",
             proof.query_nonce,
-            params.deep.query_grind.threshold(),
+            deep.query_grind.threshold(),
         ) {
             return Err("ring: query grind nonce invalid");
         }

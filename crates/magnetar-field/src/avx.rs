@@ -909,7 +909,13 @@ pub fn axpy_run(dst: &mut [Gf128], src: &[Gf128], r: Gf128, count: usize) -> usi
             }
             2 * n2
         }
-        SimdKind::Scalar => count,
+        // The scalar backend consumes nothing here — the tail loop below
+        // performs the whole run. (This arm previously returned `count`,
+        // which told every caller "already done" while computing nothing:
+        // the encoded codewords, the commitment roots, and every
+        // axpy-derived round message were silently wrong whenever the
+        // measured dispatch picked Scalar.)
+        SimdKind::Scalar => 0,
     };
     for k in done..count {
         dst[k] += crate::gf128::mul(src[k], r);

@@ -266,6 +266,34 @@ impl DeepParams {
     pub fn is_on(&self) -> bool {
         self.samples > 0
     }
+
+    /// The **least-work** parameters for a ring switch of `n_total` block
+    /// variables at rate `2^-k` (BEEP's ladder discipline: the m DEEP
+    /// samples make the sampling error fall exponentially, so the ladder
+    /// trades samples against grinding and picks the cheapest pair that
+    /// still reaches `self.target_bits` round-by-round). Falls back to
+    /// `self` when the geometry is outside the profiled ladder — the
+    /// hand-set fields remain the conservative operating point.
+    ///
+    /// Both the prover and the verifier derive from the public geometry
+    /// (`k`, `n_total`) and the public target, so the derived schedule is
+    /// agreement-safe without transmitting anything.
+    pub fn derive_for(&self, k: usize, n_total: usize) -> DeepParams {
+        if !self.is_on() {
+            return DeepParams::off();
+        }
+        match deep_ladder(k, n_total, self.target_bits) {
+            Ok((params, _lines)) => DeepParams {
+                samples: params.samples,
+                bind_points: params.bind_points.max(self.bind_points),
+                fold_grind: params.fold_grind,
+                bind_grind: params.bind_grind,
+                query_grind: params.query_grind,
+                target_bits: self.target_bits,
+            },
+            Err(_) => self.clone(),
+        }
+    }
 }
 
 impl Default for DeepParams {
@@ -467,6 +495,16 @@ impl DeepChain {
     /// absorb, send the round message, grind, and draw `(ρ, ζs)`. Folds
     /// `W` and the claim; **the caller folds the table at `ρ`**.
     /// Returns `(answers, msg, r, zetas, nonce)`.
+    ///
+    /// The prover work is BEEP's one-pass discipline (the `affine_fast`
+    /// form): the sample eq tables are built ONCE per round and shared
+    /// between the answers, the round message, and the weight fold — the
+    /// answers and the message come out of ONE fused pass over the table
+    /// (each pair contributes to every sample dot and both message
+    /// coefficients while the row is in cache), and the fold is a second
+    /// pass that reuses the same tables. The pre-fusion form spent
+    /// `2m + 2` table passes and `2m` eq builds per round; this spends
+    /// two passes and one `m`-table build.
     pub fn round(
         &mut self,
         t: &mut Transcript,
@@ -481,15 +519,64 @@ impl DeepChain {
         let pts: Vec<Vec<Gf128>> = (0..samples)
             .map(|i| flat[i * dim..(i + 1) * dim].to_vec())
             .collect();
-        let answers = Self::answers(table, &pts);
+        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
+        // One fused pass: the m answer pairs and the round message.
+        let (answers, msg) = self.fused_answers_message(table, &eqs);
         t.absorb_field(&format!("{label}-deep-ans"), &answers);
-        let msg = self.round_message(table);
         t.absorb_field(&format!("{label}-deep-msg"), &msg);
         let nonce = t.grind_pow(&format!("{label}-deep-pow"), grind.threshold());
         let r = t.challenge_field(&format!("{label}-deep-r"));
         let zetas = t.challenge_field_vec(&format!("{label}-deep-zeta"), samples);
-        self.fold(r, msg, &pts, &zetas, &answers);
+        self.fold_shared_eqs(r, msg, &eqs, &zetas, &answers);
         (answers, msg, r, zetas, nonce)
+    }
+
+    /// The fused pass: the m answer pairs `b_{s,0} = <f_0, eq_s>`,
+    /// `b_{s,1} = <f_1, eq_s>` and the round message
+    /// `[h(0), h_2] = [Σ f_0 W_0, Σ (f_0+f_1)(W_0+W_1)]` in one traversal
+    /// of `table` (each pair multiplies against every eq table and the
+    /// weight pair while it is in cache). Parallel over 2^11-pair chunks;
+    /// every accumulator is an XOR sum, so the reduction is
+    /// order-independent.
+    fn fused_answers_message(&self, table: &[Gf128], eqs: &[Vec<Gf128>]) -> (Vec<Gf128>, [Gf128; 2]) {
+        debug_assert_eq!(table.len(), self.w.len());
+        let m = eqs.len();
+        let width = 2 + 2 * m;
+        let accs: Vec<Vec<Gf128>> = table
+            .par_chunks(2 << 10)
+            .zip(self.w.par_chunks(2 << 10))
+            .enumerate()
+            .map(|(ci, (fc, wc))| {
+                let base = ci << 10; // the eq tables' index of this chunk's j = 0
+                let mut local = vec![ZERO; width];
+                let mut j = 0usize;
+                while j + 1 < fc.len() {
+                    let f0 = fc[j];
+                    let f1 = fc[j + 1];
+                    let w0 = wc[j];
+                    let w1 = wc[j + 1];
+                    local[0] += mul(f0, w0);
+                    local[1] += mul(f0 + f1, w0 + w1);
+                    let idx = base + (j >> 1);
+                    for (s, eq) in eqs.iter().enumerate() {
+                        let e = eq[idx];
+                        local[2 + 2 * s] += mul(f0, e);
+                        local[3 + 2 * s] += mul(f1, e);
+                    }
+                    j += 2;
+                }
+                local
+            })
+            .collect();
+        let mut total = vec![ZERO; width];
+        for l in &accs {
+            for (a, &b) in total.iter_mut().zip(l) {
+                *a += b;
+            }
+        }
+        let msg = [total[0], total[1]];
+        let answers = total[2..].to_vec();
+        (answers, msg)
     }
 
     /// `W += Σ_i ζ_i eq(z_i)` (points in the level-0 layout).
@@ -554,18 +641,20 @@ impl DeepChain {
     /// Fold the lowest bit at `ρ`: `W' = (1+ρ)W_0 + ρW_1 + Σ ζ_j eq(z_j)`
     /// (the points in the level-`(i+1)` layout), and
     /// `v' = h(ρ) + Σ ζ_j·((1+ρ)b_{j,0} + ρb_{j,1})`.
-    pub fn fold(
+    ///
+    /// The eq tables arrive prebuilt (shared with the round's fused
+    /// answers pass — BEEP's no-second-build discipline).
+    fn fold_shared_eqs(
         &mut self,
         r: Gf128,
         msg: [Gf128; 2],
-        pts: &[Vec<Gf128>],
+        eqs: &[Vec<Gf128>],
         zetas: &[Gf128],
         answers: &[Gf128],
     ) {
-        assert_eq!(pts.len(), zetas.len());
-        assert_eq!(answers.len(), 2 * pts.len());
+        debug_assert_eq!(eqs.len(), zetas.len());
+        debug_assert_eq!(answers.len(), 2 * eqs.len());
         let half = self.w.len() / 2;
-        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
         let old = std::mem::replace(&mut self.w, Vec::with_capacity(half));
         let mut w2 = vec![ZERO; half];
         w2.par_chunks_mut(1 << 10)
@@ -590,6 +679,23 @@ impl DeepChain {
             let b1 = answers[2 * j + 1];
             self.claim += mul(z, b0 + mul(r, b0 + b1));
         }
+    }
+
+    /// Fold the lowest bit at `ρ`: `W' = (1+ρ)W_0 + ρW_1 + Σ ζ_j eq(z_j)`
+    /// (the points in the level-`(i+1)` layout), and
+    /// `v' = h(ρ) + Σ ζ_j·((1+ρ)b_{j,0} + ρb_{j,1})`.
+    pub fn fold(
+        &mut self,
+        r: Gf128,
+        msg: [Gf128; 2],
+        pts: &[Vec<Gf128>],
+        zetas: &[Gf128],
+        answers: &[Gf128],
+    ) {
+        assert_eq!(pts.len(), zetas.len());
+        assert_eq!(answers.len(), 2 * pts.len());
+        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
+        self.fold_shared_eqs(r, msg, &eqs, zetas, answers);
     }
 }
 
@@ -880,6 +986,10 @@ impl DeepPair {
     /// **The caller folds both tables at `ρ`.** Returns the per-chain
     /// answers, the per-chain messages, the challenge, the ζ batch, and
     /// the nonce.
+    ///
+    /// The shared points' eq tables are built ONCE and reused by both
+    /// chains' fused answer/message passes AND both weight folds (the
+    /// pair spends `2` passes per chain per round instead of `2m + 2`).
     pub fn round(
         &mut self,
         t: &mut Transcript,
@@ -896,19 +1006,18 @@ impl DeepPair {
         let pts: Vec<Vec<Gf128>> = (0..samples)
             .map(|i| flat[i * dim..(i + 1) * dim].to_vec())
             .collect();
-        let ans_a = DeepChain::answers(table_a, &pts);
-        let ans_b = DeepChain::answers(table_b, &pts);
+        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
+        let (ans_a, msg_a) = self.a.fused_answers_message(table_a, &eqs);
+        let (ans_b, msg_b) = self.b.fused_answers_message(table_b, &eqs);
         t.absorb_field(&format!("{label}-deep-ans-a"), &ans_a);
         t.absorb_field(&format!("{label}-deep-ans-b"), &ans_b);
-        let msg_a = self.a.round_message(table_a);
-        let msg_b = self.b.round_message(table_b);
         t.absorb_field(&format!("{label}-deep-msg-a"), &msg_a);
         t.absorb_field(&format!("{label}-deep-msg-b"), &msg_b);
         let nonce = t.grind_pow(&format!("{label}-deep-pow"), grind.threshold());
         let r = t.challenge_field(&format!("{label}-deep-r"));
         let zetas = t.challenge_field_vec(&format!("{label}-deep-zeta"), samples);
-        self.a.fold(r, msg_a, &pts, &zetas, &ans_a);
-        self.b.fold(r, msg_b, &pts, &zetas, &ans_b);
+        self.a.fold_shared_eqs(r, msg_a, &eqs, &zetas, &ans_a);
+        self.b.fold_shared_eqs(r, msg_b, &eqs, &zetas, &ans_b);
         (vec![ans_a, ans_b], [msg_a, msg_b], r, zetas, nonce)
     }
 }
@@ -1078,7 +1187,7 @@ mod tests {
             let mut cur2 = table.clone();
             let mut caught_early = false;
             for i in 0..n {
-                let (mut answers, msg, r, _zetas, nonce) =
+                let (mut answers, msg, _r, _zetas, nonce) =
                     chain2.round(&mut t2, &cur2, m, params.fold_grind, "dt");
                 if i == 0 {
                     answers[0] += Gf128(1); // lie about one answer
@@ -1086,14 +1195,18 @@ mod tests {
                 match ver2.round(&mut tv2, msg, &answers, nonce, params.fold_grind, "dt") {
                     // The lie can be caught at once: the tampered answer
                     // changes the absorbed state, so the ground nonce of
-                    // the very round (or a later one) fails.
+                    // the very round (or a later one) fails. When the
+                    // ground nonce happens to pass anyway (probability
+                    // ~2^-grind per round), the verifier's transcript has
+                    // diverged from the prover's, so the drawn challenge
+                    // differs too — fold at the VERIFIER's challenge and
+                    // let the final check catch the lie.
                     Err(_) => {
                         caught_early = true;
                         break;
                     }
                     Ok((r2, _)) => {
-                        assert_eq!(r, r2);
-                        cur2 = fold_table(&cur2, r);
+                        cur2 = fold_table(&cur2, r2);
                     }
                 }
             }
@@ -1154,5 +1267,31 @@ mod tests {
         // The no-grind degenerate case: nonce 0 always passes.
         let mut t3 = Transcript::new("pow-test", &[b"x"]);
         assert_eq!(t3.grind_pow("any", u64::MAX), 0);
+    }
+
+    /// The fast grind's prefix-clone discipline must produce probes
+    /// BYTE-IDENTICAL to the per-candidate `pow_probe` form (the
+    /// verifier's mirror), at several thresholds and after transcript
+    /// state has advanced (the prefix depends on the duplex state).
+    #[test]
+    fn fast_grind_matches_pow_probe() {
+        let mut t = Transcript::new("pow-identity", &[b"a", b"b"]);
+        // Advance the transcript state first.
+        let _ = t.challenge_field("warm");
+        t.absorb_field("warm2", &[Gf128(0xdeadbeef), Gf128(1)]);
+        for bits in [4u32, 8, 12] {
+            let thr = 1u64 << (64 - bits);
+            // The probe must be evaluated on the PRE-grind state: clone
+            // the transcript (its duplex state is what the grind hashed).
+            let mut mirror = t.clone();
+            let nonce = t.grind_pow(&format!("site-{bits}"), thr);
+            // The accepted nonce passes under the reference probe form.
+            let probe = mirror.pow_probe(&format!("site-{bits}"), nonce);
+            assert!(probe < thr, "bits={bits}: probe {probe:#x} >= {thr:#x}");
+            if nonce > 0 {
+                let prev = mirror.pow_probe(&format!("site-{bits}"), nonce - 1);
+                assert!(prev >= thr, "bits={bits}: an earlier nonce passed");
+            }
+        }
     }
 }

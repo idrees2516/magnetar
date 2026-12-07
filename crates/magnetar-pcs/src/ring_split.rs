@@ -281,10 +281,46 @@ fn fold_values_in_place(v: &mut Vec<Gf128>, r: Gf128) {
 }
 
 /// The parallel variant of [`fold_values_in_place`] for the full-size
-/// shadow tables (one write per pair, chunked).
+/// shadow tables.
+///
+/// The pair fold runs chunk-locally (race-free: within one worker chunk
+/// every write target `i/2` is only touched after both of its source
+/// reads), and a second pass then compacts every chunk's folded first
+/// half down to its **global** output range. The compaction is the piece
+/// the first version was missing: it folded each 2^12-entry chunk in
+/// place and truncated, so every shadow table longer than ONE chunk
+/// stranded all later chunks' outputs above the truncation point — the
+/// kept table was the first chunk's folds followed by the second
+/// chunk's *unfolded* inputs (the failing geometries: any `2^{n_total+k}`
+/// beyond `2^{11}`, caught by the DEEP tail check as a shadow/chains
+/// mismatch).
+///
+/// Phase-B ordering: chunk `c ≥ 1`'s outputs move from
+/// `[CHUNK·c, CHUNK·c + OUT)` to `[OUT·c, OUT·(c+1))`. Every destination
+/// range lies in `[OUT, n)` and only ever overlaps the *source* range of
+/// the strictly earlier chunk `c/2` (already copied out when chunk `c`
+/// runs — increasing order); no later chunk reads it as a source again
+/// (all later sources sit at `≥ CHUNK·(c+1) > OUT·(c+1)`).
 fn fold_values_in_place_par(v: &mut Vec<Gf128>, r: Gf128) {
+    /// Input entries per worker chunk (a power of two ≥ 4).
+    const CHUNK: usize = 1 << 11;
+    /// Outputs per chunk.
+    const OUT: usize = CHUNK / 2;
     let n = v.len() / 2;
-    v.par_chunks_mut(1 << 11).for_each(|chunk| {
+    if v.len() <= CHUNK {
+        // One chunk: the local fold IS the global layout.
+        let mut i = 0usize;
+        while i + 1 < v.len() {
+            let a = v[i];
+            let b = v[i + 1];
+            v[i / 2] = a + mul(r, a + b);
+            i += 2;
+        }
+        v.truncate(n);
+        return;
+    }
+    // Phase A: chunk-local pair folds (all reads/writes stay in-chunk).
+    v.par_chunks_mut(CHUNK).for_each(|chunk| {
         let mut i = 0usize;
         while i + 1 < chunk.len() {
             let a = chunk[i];
@@ -293,6 +329,16 @@ fn fold_values_in_place_par(v: &mut Vec<Gf128>, r: Gf128) {
             i += 2;
         }
     });
+    // Phase B: compact each chunk's outputs to the global output range.
+    // `v.len()` is a power of two ≥ 2·CHUNK here, so every chunk is full.
+    let n_chunks = v.len() / CHUNK;
+    debug_assert_eq!(v.len() % CHUNK, 0);
+    for c in 1..n_chunks {
+        let src_lo = c * CHUNK;
+        let dst_lo = c * OUT;
+        debug_assert!(dst_lo + OUT <= src_lo, "compaction destinations must sit below sources");
+        v.copy_within(src_lo..src_lo + OUT, dst_lo);
+    }
     v.truncate(n);
 }
 
@@ -575,8 +621,10 @@ pub fn prove_ring_switch_split(
     // 3b. The BEEP layer's state: the full-shadow pair (built once, folded
     //     in place per round — the answers and round messages of every
     //     fold round are computed from it), bound out-of-domain before
-    //     round 0.
-    let deep_on = params.deep.is_on();
+    //     round 0. The schedule is the LADDER's least-work selection for
+    //     this geometry (the verifier derives the same).
+    let deep = params.deep.derive_for(params.k, geo.n_total());
+    let deep_on = deep.is_on();
     let (mut shadow_p, mut shadow_c, per_seg) = if deep_on {
         let _pt_shadow = STimer::new("split-shadow");
         split_rss("shadow-start");
@@ -590,13 +638,13 @@ pub fn prove_ring_switch_split(
     let mut pair = deep_on.then(|| DeepPair::new(shadow_p.len()));
     let mut deep_proof = if deep_on {
         let mut dlp = DeepLayerProof::default();
-        if params.deep.bind_points > 0 {
+        if deep.bind_points > 0 {
             let (answers, _zetas, nonce) = pair.as_mut().unwrap().bind(
                 t,
                 &shadow_p,
                 &shadow_c,
-                params.deep.bind_points,
-                params.deep.bind_grind,
+                deep.bind_points,
+                deep.bind_grind,
                 "ring",
             );
             dlp.bind_answers = answers;
@@ -622,8 +670,8 @@ pub fn prove_ring_switch_split(
                 t,
                 &shadow_p,
                 &shadow_c,
-                params.deep.samples,
-                params.deep.fold_grind,
+                deep.samples,
+                deep.fold_grind,
                 "ring",
             );
             deep_proof.rounds.push(msgs.to_vec());
@@ -703,7 +751,7 @@ pub fn prove_ring_switch_split(
     //    chain)` regardless of the segment count (the 2^21+ envelope).
     let _pt_q = STimer::new("split-openings");
     let query_nonce = if deep_on {
-        t.grind_pow("ring-query-pow", params.deep.query_grind.threshold())
+        t.grind_pow("ring-query-pow", deep.query_grind.threshold())
     } else {
         0
     };
@@ -950,7 +998,10 @@ pub fn verify_ring_switch_split(
     let mut verifier = SumcheckVerifier::new(n_total, y, &public, terms, BindOrder::Increasing);
     let mut challenges = Vec::with_capacity(n_total);
     // The BEEP layer's mirror (the merged (P, C) pair as one DEEP pair).
-    let deep_on = params.deep.is_on();
+    // The schedule: the ladder's least-work derivation, as on the prover's
+    // side (the same public geometry).
+    let deep = params.deep.derive_for(params.k, geo.n_total());
+    let deep_on = deep.is_on();
     if deep_on != proof.deep.is_some() {
         return Err("split ring: deep layer presence mismatch");
     }
@@ -964,7 +1015,7 @@ pub fn verify_ring_switch_split(
                 t,
                 &dp.bind_answers,
                 dp.bind_nonce,
-                params.deep.bind_grind,
+                deep.bind_grind,
                 "ring",
             ) {
                 return Err("split ring: deep bind nonce invalid");
@@ -997,7 +1048,7 @@ pub fn verify_ring_switch_split(
                     .ok_or("split ring: deep round message missing")?,
             ];
             let nonce = dp.nonces.get(i).copied().unwrap_or(0);
-            let (r, _zetas) = dpv.round(t, msgs, answers, nonce, params.deep.fold_grind, "ring")?;
+            let (r, _zetas) = dpv.round(t, msgs, answers, nonce, deep.fold_grind, "ring")?;
             r
         } else {
             t.challenge_field("ring-eval")
@@ -1045,7 +1096,7 @@ pub fn verify_ring_switch_split(
         if !t.verify_pow(
             "ring-query-pow",
             proof.query_nonce,
-            params.deep.query_grind.threshold(),
+            deep.query_grind.threshold(),
         ) {
             return Err("split ring: query grind nonce invalid");
         }
@@ -1142,7 +1193,6 @@ mod tests {
         use rand::RngExt;
         Gf128(rng.random::<u128>())
     }
-
     /// The split ring at several geometries: prove + verify + the
     /// standard tamper classes.
     #[test]
@@ -1274,6 +1324,62 @@ mod tests {
                     verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
                 );
             }
+        }
+    }
+
+    /// The parallel shadow fold must be byte-identical to the sequential
+    /// fold at every size — in particular across the 2^11-entry chunk
+    /// threshold, where the pre-compaction version stranded every later
+    /// chunk's outputs above the truncation point (the multi-segment
+    /// DEEP-layer corruption).
+    #[test]
+    fn par_fold_matches_sequential() {
+        let mut rng = rand::rng();
+        for log2_len in [8usize, 11, 12, 13, 14] {
+            let len = 1usize << log2_len;
+            let base: Vec<Gf128> = (0..len).map(|_| rg(&mut rng)).collect();
+            for log2_r in [0u32, 64, 127] {
+                let r = Gf128(1u128 << log2_r);
+                let mut seq = base.clone();
+                fold_values_in_place(&mut seq, r);
+                let mut par = base.clone();
+                fold_values_in_place_par(&mut par, r);
+                assert_eq!(seq, par, "log2_len={log2_len} r-bit={log2_r}");
+                // And a full chain of folds (every round halves again).
+                let mut seq2 = base.clone();
+                let mut par2 = base.clone();
+                for round in 0..(log2_len - 1) {
+                    let r = rg(&mut rng);
+                    fold_values_in_place(&mut seq2, r);
+                    fold_values_in_place_par(&mut par2, r);
+                    assert_eq!(seq2, par2, "round {round} of {log2_len}");
+                }
+            }
+        }
+    }
+
+    /// The DEEP-layer geometries beyond the chunk threshold: the failing
+    /// shapes of the pre-compaction bug, at the PCS level.
+    #[test]
+    fn split_ring_deep_beyond_chunk_threshold() {
+        let mut rng = rand::rng();
+        // n_total + k spans 12..14 — every row previously failed with
+        // "deep: final tail inner product mismatch".
+        for (n_s, sigma, k) in [
+            (10usize, 1usize, 1usize),
+            (9, 2, 1),
+            (11, 1, 1),
+            (10, 2, 1),
+            (11, 1, 2),
+        ] {
+            let geo = SplitGeometry::new(n_s, sigma, k);
+            let params = crate::eval::PcsParams {
+                k,
+                queries: 6,
+                deep: crate::deep::DeepParams::default(),
+                domain: format!("test-split-deep-big-{n_s}-{sigma}-{k}"),
+            };
+            split_ring_case(&mut rng, &geo, &params);
         }
     }
 }
