@@ -450,6 +450,227 @@ pub fn witness_row(rec: &CycleRecord, row: &RomRow, public_x: &[Gf128]) -> Vec<G
     z
 }
 
+/// The **bit-packed** form of [`witness_row`]: the same column layout,
+/// one bit per column in `out` (`ceil(M / 64)` words; the low bit of every
+/// written value — the entries are all 0/1 except the public-x words,
+/// whose low bit is what the packed witness reads). This is the hot path
+/// of the witness assembly: no per-cycle allocation and no
+/// 16-byte-per-column zeroing — the row is mostly zero, so a 64-word
+/// bitset clear plus the written columns is the whole cost (the
+/// Vec<Gf128> form allocates and zeroes 64 KiB per cycle, 256 MiB of
+/// allocation traffic at a 2^12 trace).
+pub fn witness_row_bits(rec: &CycleRecord, row: &RomRow, public_x: &[Gf128], out: &mut [u64]) {
+    debug_assert_eq!(out.len(), WITNESS_LAYOUT::M.div_ceil(64));
+    out.fill(0);
+    let set = |out: &mut [u64], col: usize, b: bool| {
+        if b {
+            out[col >> 6] |= 1u64 << (col & 63);
+        }
+    };
+    let put_word = |out: &mut [u64], off: usize, w: u64| {
+        // 64 consecutive column-bits = exactly one u64.
+        out[(off >> 6)] = w; // off is 64-aligned (every word column is)
+        debug_assert_eq!(off & 63, 0);
+    };
+    put_word(out, WITNESS_LAYOUT::RS1, rec.rs1_val);
+    put_word(out, WITNESS_LAYOUT::RS2, rec.rs2_val);
+    put_word(out, WITNESS_LAYOUT::RD, rec.rd_val);
+    put_word(out, WITNESS_LAYOUT::LOAD_VAL, rec.ram_word);
+    put_word(out, WITNESS_LAYOUT::SHIFT_OUT, rec.shift_out);
+    // The adder operands.
+    let sub = (rec.is_arith && rec.is_sub_op) as u64;
+    let t1 = rec.alu_a;
+    let t2 = rec.alu_b ^ if sub != 0 { u64::MAX } else { 0 };
+    put_word(out, WITNESS_LAYOUT::T1, t1);
+    put_word(out, WITNESS_LAYOUT::T2, t2);
+    let mut carry = 0u64;
+    let mut c = sub;
+    for i in 0..64 {
+        carry |= c << i;
+        let a = (t1 >> i) & 1;
+        let b = (t2 >> i) & 1;
+        c = (a & b) | (a & c) | (b & c);
+    }
+    put_word(out, WITNESS_LAYOUT::CARRY_OFF, carry);
+    let alu = if rec.is_arith {
+        t1 ^ t2 ^ carry
+    } else {
+        rec.alu_out
+    };
+    put_word(out, WITNESS_LAYOUT::ALU, alu);
+    // The router source copies.
+    put_word(out, WITNESS_LAYOUT::SHIFT_SRC, rec.rs1_val);
+    put_word(out, WITNESS_LAYOUT::STORE_OLD, rec.ram_word);
+    put_word(out, WITNESS_LAYOUT::STORE_SRC, rec.rs2_val);
+    // Flags.
+    let f = WITNESS_LAYOUT::FLAGS;
+    set(out, f + WITNESS_LAYOUT::F_SUB, sub != 0);
+    set(out, f + WITNESS_LAYOUT::F_WE, rec.we);
+    set(out, f + WITNESS_LAYOUT::F_IS_LOAD, rec.is_load);
+    set(out, f + WITNESS_LAYOUT::F_IS_STORE, rec.is_store);
+    set(out, f + WITNESS_LAYOUT::F_IS_ARITH, rec.is_arith);
+    set(out, f + WITNESS_LAYOUT::F_HALT, rec.halted_latch);
+    set(out, f + WITNESS_LAYOUT::F_IS_SHIFT, rec.is_shift);
+    set(out, f + WITNESS_LAYOUT::F_IS_LOGIC, rec.is_logic);
+    set(out, f + WITNESS_LAYOUT::F_LD_BYTE, rec.ld_byte);
+    set(out, f + WITNESS_LAYOUT::F_LD_HALF, rec.ld_half);
+    set(out, f + WITNESS_LAYOUT::F_LD_WORD, rec.ld_word);
+    // The store offset bits.
+    for k in 0..3 {
+        set(out, WITNESS_LAYOUT::OFF + k, (rec.byte_offset >> k) & 1 == 1);
+    }
+    // The RAM word address and the micro-PC.
+    for k in 0..8 {
+        set(out, WITNESS_LAYOUT::RAM_ADDR + k, (rec.ram_addr >> k) & 1 == 1);
+        set(out, WITNESS_LAYOUT::PC + k, (rec.micro_pc >> k) & 1 == 1);
+    }
+    // The instruction bus.
+    put_bus_bits(out, WITNESS_LAYOUT::FETCH, row);
+    // The branch-taken flag.
+    set(out, f + WITNESS_LAYOUT::F_TAKEN, rec.branch_taken);
+    // ---- The cross-step / flag-derivation aux ----
+    // The running zero-product of the ALU word.
+    {
+        let mut zp = true;
+        for i in 0..64usize {
+            zp = zp && ((alu >> i) & 1 == 0);
+            set(out, WITNESS_LAYOUT::ZERO + i, zp);
+        }
+    }
+    // The opcode indicators (running products).
+    let get = |out: &[u64], col: usize| out[col >> 6] >> (col & 63) & 1 == 1;
+    let mut bus_bits = [false; 7];
+    for (i, b) in bus_bits.iter_mut().enumerate() {
+        *b = get(out, WITNESS_LAYOUT::FETCH + i);
+    }
+    let mut f3_bits = [false; 3];
+    for (i, b) in f3_bits.iter_mut().enumerate() {
+        *b = get(out, WITNESS_LAYOUT::FETCH + WITNESS_LAYOUT::BUS_FUNCT3 + i);
+    }
+    for (target, opcode) in [
+        (WITNESS_LAYOUT::OPSYS, 0x73u32),
+        (WITNESS_LAYOUT::OPBR, 0x63),
+    ] {
+        let mut acc = true;
+        for i in 0..7usize {
+            acc = acc && (bus_bits[i] == ((opcode >> i) & 1 == 1));
+            set(out, target + i, acc);
+        }
+    }
+    // The funct3 equalities.
+    for f3 in 0..8usize {
+        let m = (f3_bits[0] == (f3 & 1 == 1)) && (f3_bits[1] == ((f3 >> 1) & 1 == 1));
+        set(out, WITNESS_LAYOUT::EQFM + f3, m);
+        let e = m && (f3_bits[2] == ((f3 >> 2) & 1 == 1));
+        set(out, WITNESS_LAYOUT::EQF + f3, e);
+    }
+    // The comparison products.
+    let rs1_63 = rec.rs1_val >> 63 & 1 == 1;
+    let rs2_63 = rec.rs2_val >> 63 & 1 == 1;
+    let alu_63 = alu >> 63 & 1 == 1;
+    let lt_s = if rs1_63 != rs2_63 { rs1_63 } else { alu_63 };
+    set(out, WITNESS_LAYOUT::LTSA, (rs1_63 != rs2_63) && rs1_63);
+    set(out, WITNESS_LAYOUT::LTSB, (rs1_63 == rs2_63) && alu_63);
+    // lt_u = 1 + carry_out of t1 + t2 + c0 (the borrow of rs1 - rs2).
+    let t1_63 = t1 >> 63 & 1 == 1;
+    let t2_63 = t2 >> 63 & 1 == 1;
+    let c63 = carry >> 63 & 1 == 1;
+    let ltua = t1_63 && t2_63;
+    let ltub = c63 && (t1_63 != t2_63);
+    set(out, WITNESS_LAYOUT::LTUA, ltua);
+    set(out, WITNESS_LAYOUT::LTUB, ltub);
+    let lt_u = !(ltua ^ ltub);
+    // The comparison mux: (e0+e1)·z63, (e4+e5)·lt_s, (e6+e7)·lt_u.
+    let mut zf = [false; 8];
+    for (i, b) in zf.iter_mut().enumerate() {
+        *b = get(out, WITNESS_LAYOUT::EQF + i);
+    }
+    let zz = get(out, WITNESS_LAYOUT::ZERO + 63);
+    set(out, WITNESS_LAYOUT::CEQ, (zf[0] || zf[1]) && zz);
+    set(out, WITNESS_LAYOUT::CLT, (zf[4] || zf[5]) && lt_s);
+    set(out, WITNESS_LAYOUT::CLU, (zf[6] || zf[7]) && lt_u);
+    // The gated load zero-extension.
+    let ld_word_b = rec.ld_word;
+    let is_load_b = rec.is_load;
+    let nh_val = !rec.ld_word && !rec.ld_half;
+    set(out, WITNESS_LAYOUT::ZE16, !ld_word_b && is_load_b);
+    set(out, WITNESS_LAYOUT::ZE8, nh_val && is_load_b);
+    // The byte-lane eq aux (over the store/load offset).
+    for a in 0..8usize {
+        let bit =
+            |k: usize, v: usize| (((rec.byte_offset >> k) & 1) as usize) ^ ((v >> k) & 1) == 0;
+        let p = bit(0, a) && bit(1, a);
+        set(out, WITNESS_LAYOUT::PA + a, p);
+        set(out, WITNESS_LAYOUT::EQA + a, p && bit(2, a));
+        // The +1 lane (mod 8): EQB_a = [off ≡ a−1 (mod 8)].
+        let b = (a + 7) & 7;
+        let p2 = bit(0, b) && bit(1, b);
+        set(out, WITNESS_LAYOUT::PB + a, p2);
+        set(out, WITNESS_LAYOUT::EQB + a, p2 && bit(2, b));
+        // Conditionals.
+        set(
+            out,
+            WITNESS_LAYOUT::CA + a,
+            get(out, WITNESS_LAYOUT::EQA + a) && rec.ld_byte,
+        );
+        set(
+            out,
+            WITNESS_LAYOUT::CH + a,
+            get(out, WITNESS_LAYOUT::EQA + a) && rec.ld_half,
+        );
+        set(
+            out,
+            WITNESS_LAYOUT::CH2 + a,
+            get(out, WITNESS_LAYOUT::EQB + a) && rec.ld_half,
+        );
+    }
+    set(out, WITNESS_LAYOUT::NH, nh_val);
+    set(out, WITNESS_LAYOUT::WNL, rec.we && !rec.is_load);
+    set(out, WITNESS_LAYOUT::ONE_COL, true);
+    for (j, &xv) in public_x.iter().enumerate() {
+        // The packed witness reads each column's LOW bit.
+        set(out, WITNESS_LAYOUT::ONE_COL + 1 + j, xv.0 & 1 == 1);
+    }
+}
+
+/// The instruction-bus bits (the `put_bus` form for the bitset row).
+#[inline]
+fn put_bus_bits(out: &mut [u64], off: usize, row: &RomRow) {
+    let op = row.raw & 0x7f;
+    let set = |out: &mut [u64], col: usize, b: bool| {
+        if b {
+            out[col >> 6] |= 1u64 << (col & 63);
+        }
+    };
+    for i in 0..WITNESS_LAYOUT::OP_BITS {
+        set(out, off + WITNESS_LAYOUT::BUS_OP + i, (op >> i) & 1 == 1);
+    }
+    let rd6 = if row.rd == 0 { 32 } else { row.rd };
+    for i in 0..WITNESS_LAYOUT::IDX_BITS {
+        set(out, off + WITNESS_LAYOUT::BUS_RD + i, ((rd6 as u64) >> i) & 1 == 1);
+        set(
+            out,
+            off + WITNESS_LAYOUT::BUS_RS1 + i,
+            ((row.rs1 as u64) >> i) & 1 == 1,
+        );
+        set(
+            out,
+            off + WITNESS_LAYOUT::BUS_RS2 + i,
+            ((row.rs2 as u64) >> i) & 1 == 1,
+        );
+    }
+    for i in 0..WITNESS_LAYOUT::FUNCT3_BITS {
+        set(
+            out,
+            off + WITNESS_LAYOUT::BUS_FUNCT3 + i,
+            (row.funct3 >> i) & 1 == 1,
+        );
+    }
+    for i in 0..WITNESS_LAYOUT::IMM_BITS {
+        set(out, off + WITNESS_LAYOUT::BUS_IMM + i, (row.imm >> i) & 1 == 1);
+    }
+}
+
 #[inline]
 fn put_word(z: &mut [Gf128], off: usize, w: u64) {
     for i in 0..64 {
@@ -1222,6 +1443,72 @@ pub fn check_row(spec: &CircuitSpec, z: &[Gf128]) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
+/// The bit-packed witness row must agree with the Vec<Gf128> form's
+/// low bits at EVERY column (the packed witness reads exactly those).
+#[test]
+fn witness_row_bits_matches_vec_form() {
+    // Deterministic pseudo-records across representative shapes.
+    for seed in 0u64..64 {
+        let mut s = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(0x1234_5678);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let rec = CycleRecord {
+            micro_pc: (next() % 4096) as usize,
+            rs1_val: next(),
+            rs2_val: next(),
+            rd_val: next(),
+            rd_old: next(),
+            we: next() & 1 == 1,
+            rd: (next() % 32) as usize,
+            ram_addr: (next() % 256) as usize,
+            ram_word: next(),
+            ram_old: next(),
+            ram_new: next(),
+            byte_offset: (next() % 8) as u8,
+            store_width: (next() % 4) as u8,
+            store_src: next(),
+            branch_taken: next() & 1 == 1,
+            next_pc: (next() % 4096) as usize,
+            alu_a: next(),
+            alu_b: next(),
+            alu_out: next(),
+            shift_out: next(),
+            is_arith: next() & 1 == 1,
+            is_logic: next() & 1 == 1,
+            is_sub_op: next() & 1 == 1,
+            is_shift: next() & 1 == 1,
+            is_load: next() & 1 == 1,
+            is_store: next() & 1 == 1,
+            ld_byte: next() & 1 == 1,
+            ld_half: next() & 1 == 1,
+            ld_word: next() & 1 == 1,
+            halted_latch: next() & 1 == 1,
+        };
+        let row = RomRow {
+            kind: crate::expand::VirtualKind::Alu,
+            raw: (next() as u32) & 0x00ff_ffff,
+            imm: next(),
+            rd: (next() % 32) as usize,
+            rs1: (next() % 32) as usize,
+            rs2: (next() % 32) as usize,
+            funct3: (next() % 8) as u32,
+        };
+        let public_x: Vec<Gf128> = (0..4).map(|i| Gf128(next().wrapping_mul(1 + i).into())).collect();
+        let z = witness_row(&rec, &row, &public_x);
+        let mut bits = vec![0u64; WITNESS_LAYOUT::M.div_ceil(64)];
+        witness_row_bits(&rec, &row, &public_x, &mut bits);
+        for col in 0..WITNESS_LAYOUT::M {
+            let vec_bit = z[col].0 & 1 == 1;
+            let bits_bit = bits[col >> 6] >> (col & 63) & 1 == 1;
+            assert_eq!(vec_bit, bits_bit, "seed {seed} column {col}");
+        }
+    }
+}
+
     use super::*;
 
     #[test]

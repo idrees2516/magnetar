@@ -66,9 +66,17 @@
 //! the selected `(m, threshold, grind bits)` are the least-work parameters
 //! reaching the round-by-round target.
 
-use magnetar_field::{mul, EqBits, Gf128, ZERO};
+use magnetar_field::{eq_build_fused, mul, EqBits, Gf128, ZERO};
 use magnetar_hash::Transcript;
 use rayon::prelude::*;
+
+/// The round's m sample eq tables — the FUSED build (half the
+/// multiplications of the doubling form: one multiply and one add per
+/// produced entry), built in PARALLEL across the samples (the tables are
+/// independent). Each table is `2^{level-(i+1) vars}` entries.
+fn build_eq_tables(pts: &[Vec<Gf128>]) -> Vec<Vec<Gf128>> {
+    pts.par_iter().map(|p| eq_build_fused(p)).collect()
+}
 
 /// The log-size of the field: GF(2^128).
 const LOG_Q: f64 = 128.0;
@@ -473,21 +481,41 @@ impl DeepChain {
         let pts: Vec<Vec<Gf128>> = (0..points)
             .map(|i| flat[i * dim..(i + 1) * dim].to_vec())
             .collect();
-        let answers: Vec<Gf128> = pts
-            .iter()
-            .map(|p| {
-                let eq = EqBits::build(p).values;
-                dot_tables(table, &eq)
-            })
+        // The fused eq builds, shared by the answer dots and the weight
+        // update (the pre-fusion form rebuilt the table per point in
+        // each of the two sites — four sequential doubling builds at the
+        // level-0 geometry, the single most expensive DEEP site).
+        let eqs = build_eq_tables(&pts);
+        let answers: Vec<Gf128> = eqs
+            .par_iter()
+            .map(|eq| dot_tables(table, eq))
             .collect();
         t.absorb_field(&format!("{label}-bind-ans"), &answers);
         let nonce = t.grind_pow(&format!("{label}-bind-pow"), grind.threshold());
         let zetas = t.challenge_field_vec(&format!("{label}-bind-zeta"), points);
-        self.add_eq_weights(&pts, &zetas);
+        self.add_eq_weights_shared(&eqs, &zetas);
         for (&z, &y) in zetas.iter().zip(&answers) {
             self.claim += mul(z, y);
         }
         (answers, zetas, nonce)
+    }
+
+    /// `W += Σ_i ζ_i eq(z_i)` over PREBUILT tables (the bind's shared
+    /// form; one pass, the broadcast axpy kernel per sample).
+    fn add_eq_weights_shared(&mut self, eqs: &[Vec<Gf128>], zetas: &[Gf128]) {
+        assert_eq!(eqs.len(), zetas.len());
+        let n = self.w.len();
+        self.w
+            .par_chunks_mut(1 << 10)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci << 10;
+                for (eq, &z) in eqs.iter().zip(zetas) {
+                    let e = &eq[base..base + chunk.len()];
+                    let _ = magnetar_field::avx::axpy_run(chunk, e, z, chunk.len());
+                }
+            });
+        let _ = n;
     }
 
     /// One full fold round's transcript interaction on `table` (the
@@ -497,14 +525,16 @@ impl DeepChain {
     /// Returns `(answers, msg, r, zetas, nonce)`.
     ///
     /// The prover work is BEEP's one-pass discipline (the `affine_fast`
-    /// form): the sample eq tables are built ONCE per round and shared
-    /// between the answers, the round message, and the weight fold — the
-    /// answers and the message come out of ONE fused pass over the table
-    /// (each pair contributes to every sample dot and both message
-    /// coefficients while the row is in cache), and the fold is a second
-    /// pass that reuses the same tables. The pre-fusion form spent
-    /// `2m + 2` table passes and `2m` eq builds per round; this spends
-    /// two passes and one `m`-table build.
+    /// form): the sample eq tables are built ONCE per round — through the
+    /// FUSED build (half the multiplications of the doubling form) over
+    /// REUSED scratch, in parallel across the samples — and shared between
+    /// the answers, the round message, and the weight fold: the answers
+    /// and the message come out of ONE fused pass over the table (each
+    /// pair contributes to every sample dot and both message coefficients
+    /// while the row is in cache), and the fold is a second pass that
+    /// reuses the same tables. The pre-fusion form spent `2m + 2` table
+    /// passes and `2m` eq builds per round; this spends two passes and
+    /// one `m`-table build.
     pub fn round(
         &mut self,
         t: &mut Transcript,
@@ -519,7 +549,7 @@ impl DeepChain {
         let pts: Vec<Vec<Gf128>> = (0..samples)
             .map(|i| flat[i * dim..(i + 1) * dim].to_vec())
             .collect();
-        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
+        let eqs = build_eq_tables(&pts);
         // One fused pass: the m answer pairs and the round message.
         let (answers, msg) = self.fused_answers_message(table, &eqs);
         t.absorb_field(&format!("{label}-deep-ans"), &answers);
@@ -657,21 +687,24 @@ impl DeepChain {
         let half = self.w.len() / 2;
         let old = std::mem::replace(&mut self.w, Vec::with_capacity(half));
         let mut w2 = vec![ZERO; half];
-        w2.par_chunks_mut(1 << 10)
-            .enumerate()
-            .for_each(|(ci, chunk)| {
-                let base = ci << 10;
-                for (q, dst) in chunk.iter_mut().enumerate() {
-                    let j = base + q;
-                    let w0 = old[2 * j];
-                    let w1 = old[2 * j + 1];
-                    let mut acc = w0 + mul(r, w0 + w1);
-                    for (eq, &z) in eqs.iter().zip(zetas) {
-                        acc += mul(z, eq[j]);
-                    }
-                    *dst = acc;
-                }
-            });
+        // The fold runs through the VPCLMULQDQ pair kernel plus one
+        // broadcast axpy per sample (the `par_bind_var` chunk discipline:
+        // chunk-local kernels over global-index slices, scalar tails for
+        // the sub-lane remainder).
+        w2.par_chunks_mut(1 << 10).enumerate().for_each(|(ci, chunk)| {
+            let base = ci << 10;
+            let src = &old[2 * base..2 * (base + chunk.len())];
+            let done = magnetar_field::avx::fold_pairs(chunk, src, r, chunk.len());
+            for k in done..chunk.len() {
+                let w0 = src[2 * k];
+                let w1 = src[2 * k + 1];
+                chunk[k] = w0 + mul(r, w0 + w1);
+            }
+            for (eq, &z) in eqs.iter().zip(zetas) {
+                let e = &eq[base..base + chunk.len()];
+                let _ = magnetar_field::avx::axpy_run(chunk, e, z, chunk.len());
+            }
+        });
         self.w = w2;
         self.claim = round_value(self.claim, msg, r);
         for (j, &z) in zetas.iter().enumerate() {
@@ -962,15 +995,15 @@ impl DeepPair {
         let pts: Vec<Vec<Gf128>> = (0..points)
             .map(|i| flat[i * dim..(i + 1) * dim].to_vec())
             .collect();
-        let eqs: Vec<Vec<Gf128>> = pts.iter().map(|p| EqBits::build(p).values).collect();
-        let ans_a: Vec<Gf128> = eqs.iter().map(|e| dot_tables(table_a, e)).collect();
-        let ans_b: Vec<Gf128> = eqs.iter().map(|e| dot_tables(table_b, e)).collect();
+        let eqs = build_eq_tables(&pts);
+        let ans_a: Vec<Gf128> = eqs.par_iter().map(|e| dot_tables(table_a, e)).collect();
+        let ans_b: Vec<Gf128> = eqs.par_iter().map(|e| dot_tables(table_b, e)).collect();
         t.absorb_field(&format!("{label}-bind-ans-a"), &ans_a);
         t.absorb_field(&format!("{label}-bind-ans-b"), &ans_b);
         let nonce = t.grind_pow(&format!("{label}-bind-pow"), grind.threshold());
         let zetas = t.challenge_field_vec(&format!("{label}-bind-zeta"), points);
-        self.a.add_eq_weights(&pts, &zetas);
-        self.b.add_eq_weights(&pts, &zetas);
+        self.a.add_eq_weights_shared(&eqs, &zetas);
+        self.b.add_eq_weights_shared(&eqs, &zetas);
         for (&z, &y) in zetas.iter().zip(&ans_a) {
             self.a.add_claim(mul(z, y));
         }

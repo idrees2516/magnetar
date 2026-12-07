@@ -26,7 +26,8 @@ use crate::mosaic::{
 use crate::RomTables;
 
 use magnetar_cpu::circuit::{
-    build_circuit_batched, witness_row, CircuitSpec, InstanceGeometry, WITNESS_LAYOUT,
+    build_circuit_batched, witness_row, witness_row_bits, CircuitSpec, InstanceGeometry,
+    WITNESS_LAYOUT,
 };
 use magnetar_cpu::interp::execute;
 use magnetar_field::{mul, Gf128, ONE, ZERO};
@@ -497,19 +498,33 @@ fn build_witness(
     let w128 = geo.w128;
     debug_assert_eq!(w128, geo.w_cols / 128);
     let mut w_packed = vec![0u128; q * w128];
-    for u in 0..q {
-        for delta in 0..cpi {
-            let cycle = u * cpi + delta;
-            let Some(rec) = trace.records.get(cycle) else {
-                continue;
-            };
-            let row = &rows[rec.micro_pc % rows.len()].row;
-            let z = witness_row(rec, row, &public_x);
-            let base = u * w128;
-            for (col, &zc) in z.iter().enumerate().take(WITNESS_LAYOUT::W_COLS) {
-                if zc.0 & 1 == 1 {
-                    let c = geo.map_col(col, delta);
-                    w_packed[base + (c >> 7)] |= 1u128 << (c & 127);
+    {
+        // The bit-packed row form: no per-cycle allocation, no
+        // 16-byte-per-column zeroing (the row is mostly zero — the Vec
+        // form moved ~64 KiB per cycle through the allocator).
+        let mut z_bits = vec![0u64; magnetar_cpu::circuit::WITNESS_LAYOUT::M.div_ceil(64)];
+        for u in 0..q {
+            for delta in 0..cpi {
+                let cycle = u * cpi + delta;
+                let Some(rec) = trace.records.get(cycle) else {
+                    continue;
+                };
+                let row = &rows[rec.micro_pc % rows.len()].row;
+                witness_row_bits(rec, row, &public_x, &mut z_bits);
+                let base = u * w128;
+                // Only the W-half's words can be set; skip zero words.
+                for wcol in 0..(WITNESS_LAYOUT::W_COLS.div_ceil(64)) {
+                    let word = z_bits[wcol];
+                    if word == 0 {
+                        continue;
+                    }
+                    let mut bits = word;
+                    while bits != 0 {
+                        let b = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let c = geo.map_col((wcol << 6) + b, delta);
+                        w_packed[base + (c >> 7)] |= 1u128 << (c & 127);
+                    }
                 }
             }
         }

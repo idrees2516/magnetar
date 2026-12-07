@@ -193,6 +193,34 @@ fn partial_evals(eq_z: &[Gf128], packed: &[Gf128]) -> Vec<Gf128> {
         .to_vec()
 }
 
+/// A one-shot phase timer (the crate's `STimer` shape, shared with
+/// `ring_split`; prints under `MAGNETAR_TIME=1`).
+struct RTimer {
+    enabled: bool,
+    label: &'static str,
+    start: std::time::Instant,
+}
+impl RTimer {
+    fn new(label: &'static str) -> Self {
+        RTimer {
+            enabled: std::env::var_os("MAGNETAR_TIME").is_some(),
+            label,
+            start: std::time::Instant::now(),
+        }
+    }
+}
+impl Drop for RTimer {
+    fn drop(&mut self) {
+        if self.enabled {
+            eprintln!(
+                "[time] {:<24} {:>9.1} ms",
+                self.label,
+                self.start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
 /// Prove the bit-claim `ŵ(r_A, r_B) = y`, where the bit vector is given by
 /// its packed table `P` — the **main committed table**. `main_codeword` /
 /// `main_tree` belong to the main commitment; the fold chain reuses the
@@ -210,10 +238,13 @@ pub fn prove_ring_switch(
 ) -> RingProof {
     let n = packed.len().trailing_zeros() as usize;
     debug_assert_eq!(r_a.len(), n);
+    let _rt_all = RTimer::new("ring-total");
     // ---- 1. The partial evaluations s_b (one packed pass).
+    let _rt_partial = RTimer::new("ring-partials");
     let eq_z = EqBits::build(r_a).values;
     let partials = partial_evals(&eq_z, packed);
     drop(eq_z);
+    drop(_rt_partial);
     // The honest identity: the partials recombine to the claim (the
     // verifier checks this; asserting it catches prover-side wiring bugs).
     {
@@ -250,7 +281,9 @@ pub fn prove_ring_switch(
         }],
         claim: sigma,
     };
+    let _rt_spec = RTimer::new("ring-spec-new");
     let mut prover = SumcheckProver::new(&spec, BindOrder::Increasing);
+    drop(_rt_spec);
     let mut rounds = Vec::with_capacity(n);
     let mut challenges = Vec::with_capacity(n);
     // ---- 3b. The BEEP layer's state: one DEEP chain on the main
@@ -263,9 +296,12 @@ pub fn prove_ring_switch(
     //     proof-of-work grinding.
     let deep = params.deep.derive_for(params.k, n);
     let deep_on = deep.is_on();
+    let _rt_prover = RTimer::new("ring-prover-new");
     let mut chain = deep_on.then(|| DeepChain::new(main_codeword.values.len()));
+    drop(_rt_prover);
     let mut deep_proof = if deep_on {
         let mut dlp = DeepLayerProof::default();
+        let _rt_bind = RTimer::new("ring-deep-bind");
         if deep.bind_points > 0 {
             let (answers, _zetas, nonce) = chain.as_mut().unwrap().bind(
                 t,
@@ -277,6 +313,7 @@ pub fn prove_ring_switch(
             dlp.bind_answers = vec![answers];
             dlp.bind_nonce = nonce;
         }
+        drop(_rt_bind);
         dlp
     } else {
         DeepLayerProof::default()
@@ -287,7 +324,11 @@ pub fn prove_ring_switch(
     let mut cw = main_codeword.clone();
     let mut values = Vec::with_capacity(n + 1);
     values.push(cw.values.clone());
+    let mut sc_ns = 0u128;
+    let mut deep_ns = 0u128;
+    let mut fold_ns = 0u128;
     for _ in 0..n {
+        let t0 = std::time::Instant::now();
         let msg = prover.message();
         rounds.push(msg.0.clone());
         // Absorb the round message with the engine's byte format (the
@@ -297,6 +338,8 @@ pub fn prove_ring_switch(
             buf.extend_from_slice(&magnetar_hash::fe_to_bytes(*cf));
         }
         t.absorb_bytes("ring-eval", &buf);
+        let t1 = std::time::Instant::now();
+        sc_ns += t0.elapsed().as_nanos();
         let r = if let Some(ch) = chain.as_mut() {
             let (answers, dmsg, r, _zetas, nonce) = ch.round(
                 t,
@@ -312,16 +355,37 @@ pub fn prove_ring_switch(
         } else {
             t.challenge_field("ring-eval")
         };
+        let t2 = std::time::Instant::now();
+        deep_ns += t1.elapsed().as_nanos();
         prover.fold_msg(&msg, r);
-        challenges.push(r);
         cw = cw.fold(0, r);
         values.push(cw.values.clone());
+        fold_ns += t2.elapsed().as_nanos();
+        challenges.push(r);
+    }
+    if std::env::var_os("MAGNETAR_TIME").is_some() {
+        eprintln!(
+            "[time] {:<24} {:>9.1} ms",
+            "ring-rounds-sc",
+            sc_ns as f64 / 1e6
+        );
+        eprintln!(
+            "[time] {:<24} {:>9.1} ms",
+            "ring-rounds-deep",
+            deep_ns as f64 / 1e6
+        );
+        eprintln!(
+            "[time] {:<24} {:>9.1} ms",
+            "ring-rounds-fold",
+            fold_ns as f64 / 1e6
+        );
     }
     let (claims, _) = prover.finish();
     let terminal_claim = claims[0];
     t.absorb_field("ring-terminal", &[terminal_claim]);
     // ---- 4. The fold chain's trees (levels 1..=n; level 0 is the
     //     commitment).
+    let _rt_trees = RTimer::new("ring-trees");
     let mut trees = Vec::with_capacity(n);
     for (i, _) in challenges.iter().enumerate() {
         trees.push(MerkleTree::build_batched(
@@ -334,8 +398,10 @@ pub fn prove_ring_switch(
     for (i, root) in level_roots.iter().enumerate() {
         t.absorb_digest(&format!("ring-root-{}", i + 1), root);
     }
+    drop(_rt_trees);
     // Correlated queries (level 0 opens against the commitment's tree),
     // drawn behind the query-grind proof of work when the DEEP layer is on.
+    let _rt_q = RTimer::new("ring-queries");
     let query_nonce = if deep_on {
         t.grind_pow("ring-query-pow", deep.query_grind.threshold())
     } else {

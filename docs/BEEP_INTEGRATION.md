@@ -73,6 +73,57 @@ scalar form achieves the same envelope and is what is implemented here.
   points, modest grinds), and `deep_ladder(k, n_total, 128.0)` derives the
   least-work parameters at each profile rate.
 
+## The 0.16.0 pass — dispatch fixes + the affine_fast discipline
+
+Two correctness bugs in the ported dispatch, then the performance
+discipline BEEP's own artifact uses (all measured in
+[`BENCHMARKS.md`](BENCHMARKS.md)'s 0.16.0 section):
+
+1. **`avx::axpy_run`'s Scalar arm returned `count` while computing
+   nothing** — every axpy-derived value (the encoded codewords, the
+   commitment roots, the discharge's identity-group folds, round
+   messages) was silently wrong whenever the measured dispatch picked
+   the scalar backend. The arm now returns 0 and the scalar tail runs
+   the whole operation; `engine_diff`/`vs_diff` (examples) pin the
+   kernels bit-identical end-to-end.
+2. **`fold_values_in_place_par` stranded chunk-local outputs** — the
+   shadow tables folded one 2^11-entry chunk at a time and truncated,
+   so any table beyond one chunk kept the later chunks' *unfolded*
+   inputs (every multi-segment tree-IVC proof at `n_total + k > 11`
+   failed the DEEP final tail check). The compaction pass now moves
+   each chunk's first half to its global output range (ordering
+   proven in the doc comment); `par_fold_matches_sequential` and
+   `split_ring_deep_beyond_chunk_threshold` pin it.
+
+On the performance side (BEEP's `affine_fast.rs` discipline, applied
+to our scalar-over-GF(2^128) form):
+
+* **The least-work ladder now drives the schedule**: both ring
+  switches derive `(m, fold grind)` from the public geometry via
+  `DeepParams::derive_for(k, n_total)` at the 120-bit target — the m
+  DEEP samples make the sampling error fall exponentially, so the
+  grinding collapses (12 hand-set bits → 3..7 ladder bits at the
+  profiled geometries); prover and verifier derive identically.
+* **One pass per fold round**: the m DEEP answers AND the round
+  message come out of ONE fused traversal of the table (each pair
+  multiplies every eq table and the weight pair while in cache); the
+  sample eq tables are built ONCE per round (the fused build, half
+  the multiplications, in parallel across samples) and shared by the
+  answers, the message, and the weight fold; the weight fold runs
+  through the VPCLMULQDQ `fold_pairs`/`axpy` kernels; the bind shares
+  the same discipline. The pre-fusion form spent `2m + 2` table
+  passes and `2m` eq builds per round; this spends two passes and
+  one `m`-table build.
+* **The `grind_vec` buffer discipline**: `grind_pow` absorbs the
+  fixed probe prefix into the Keccak state once and clones the
+  hasher per candidate — byte-identical probes
+  (`fast_grind_matches_pow_probe`), no per-candidate serialization or
+  allocation.
+
+Measured: the monolithic ring switch at 2^12 falls **87 → 37 ms**
+(the DEEP layer inside it ~52 → ~18 ms; the pcs-level `deep_bench`
+at n = 14/k = 1: 40.7 → 19.4 ms, at n = 16: 119.9 → 74.4 ms).
+
 ## Soundness accounting
 
 Per fold round, with list bound `L`, line bound `N`, threshold `t`, and `m`

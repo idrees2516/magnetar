@@ -20,6 +20,92 @@ MAGNETAR_TIME=1 cargo run --release -p magnetar-cli --bin magnetar-bench-big -- 
 cargo run --release -p magnetar-cli --bin magnetar -- profiles     # dual-rate tails
 ```
 
+## The 0.16.0 pass — the two BEEP-dispatch correctness fixes + the affine_fast one-pass DEEP layer (measured on the 2-vCPU development container)
+
+Two prover-correctness bugs fixed first (both in the 0.15.0 BEEP
+layer's dispatch), then the DEEP layer rebuilt around BEEP's own
+`affine_fast` discipline. Baseline = the 0.15.0 commit on this same
+host, single runs, ±5% noise; proofs byte-identical in size, the
+verifier path unchanged.
+
+**The bugs** (both caught by `magnetar-bench`'s Tree-IVC assert at
+HEAD — the multi-segment path could not verify at all):
+
+1. `avx::axpy_run`'s Scalar arm returned `count` ("consumed") while
+   computing nothing — whenever the measured dispatch picked the
+   scalar backend, the encoded codewords, the commitment roots, and
+   every axpy-derived round message were silently wrong (the
+   differential examples `engine_diff`/`vs_diff` now pin the kernels
+   bit-identical; the discharge's identity-group fold also discarded
+   the kernel's return and lost the tail).
+2. `fold_values_in_place_par` folded each 2^11-entry chunk in place
+   and truncated without compacting — every shadow table longer than
+   one chunk (n_total + k > 11, i.e. every multi-segment tree-IVC
+   proof at T ≥ 2^7) failed the DEEP final tail check with the kept
+   half containing the later chunks' unfolded inputs. The compaction
+   pass + `par_fold_matches_sequential` /
+   `split_ring_deep_beyond_chunk_threshold` pin it.
+
+**The DEEP layer** (BEEP's `affine_fast.rs` one-pass discipline, the
+least-work ladder, and the `grind_vec` buffer discipline):
+
+* both ring switches now run the **ladder's least-work (m, grind)**
+  for their geometry at the 120-bit target (m = 4..5 with 3..7-bit
+  grinds at the profiled shapes, instead of the hand-set m = 3 with a
+  12-bit grind — the m DEEP samples make the sampling error fall
+  exponentially, so the grinding collapses);
+* the answers AND the round message come out of **one fused pass**
+  over the table (each pair multiplies every eq table and the weight
+  pair while in cache); the sample eq tables are built **once** per
+  round (fused, parallel) and shared by the answers, the message, and
+  the weight fold; the weight fold runs through the VPCLMULQDQ
+  `fold_pairs` + `axpy` kernels; the bind shares the same discipline;
+* `grind_pow` absorbs the fixed probe prefix into the Keccak state
+  once and clones the hasher per candidate (byte-identical probes;
+  `fast_grind_matches_pow_probe` pins the identity).
+
+Measured, the monolithic ring switch at 2^12 (k = 1, the FastChunk
+profile): **87 → 37 ms** — the DEEP layer inside it 36+16 (bind) →
+~18 ms; at the pcs level (`deep_bench`, k = 1, target 120) the DEEP
+ring at n = 14 falls **40.7 → 19.4 ms** and at n = 16
+**119.9 → 74.4 ms**.
+
+**The witness assembly** now uses the bit-packed row form
+(`witness_row_bits`): the Vec<Gf128> row moved ~64 KiB per cycle
+through the allocator (256 MiB at 2^12); the bitset form clears 64
+words and writes only the touched columns, cross-validated against
+the Vec form's low bits at every column (`witness_row_bits_matches_vec_form`).
+
+**End-to-end, this host** (`magnetar-bench-big`, alu-chain, single runs):
+
+| T | 0.15.0 (cycles/s) | 0.16.0 (cycles/s) | speedup |
+|---|---|---|---|
+| 2^8  | 3,949 | 7,356 | 1.86× |
+| 2^9  | 6,138 | 8,808 | 1.43× |
+| 2^10 | 7,210 | 10,073 | 1.40× |
+| 2^11 | 8,634 | 11,035 | 1.28× |
+| 2^12 | 9,562 | 11,748 | 1.23× |
+| 2^13 | 10,028 | 11,735 | 1.17× |
+
+**The paper's Table-6 workload (`magnetar-bench-erc20`)**: the
+monolithic ladder gains ~19–23% (2^12: 9,134 → 10,746 cycles/s,
+925 tx/s), and — the load-bearing change — **the streaming ladder now
+completes**: on 0.15.0 the first multi-segment streaming proof
+(2^13, any segment count) died on the DEEP shadow corruption; it now
+proves and verifies (2^13, 2 segments: 1.43 s, 5,739 cycles/s,
+478 tx/s, 270 MiB peak).
+
+**The 2^12 phase anatomy after the pass** (`MAGNETAR_TIME=1`):
+`1-execute+witness` 41.8 → 33.7 ms; `7c-ring-switch` 87 → ~40 ms
+(deep-bind 15.6 → 4.3, deep-rounds 35.9 → ~14, trees ~6); the ring's
+phase timers (`ring-partials`, `ring-spec-new`, `ring-deep-bind`,
+`ring-rounds-{sc,deep,fold}`, `ring-trees`, `ring-queries`) are now
+part of the `MAGNETAR_TIME` attribution. The remaining measured
+levers, in order: the twists' port k-rounds (the select-fold for the
+`a_j`/insert bit-products, ~18 ms at 2^12), the lockstep rounds'
+residual (~43 ms), and the one-hot tables' dense-Gf128 format
+conversion (~10–15 ms of pure bool→Gf128→bool traffic at 2^12).
+
 ## Mikros (ePrint 2026/2646) — the bitwidth-aware SNARK benchmarks
 
 The `magnetar-mikros` crate implements the Mikros framework end-to-end on
