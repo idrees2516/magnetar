@@ -16,11 +16,17 @@ checking over a table of L cells across T cycles:
   a linearized time axis, with the strict/inclusive variants fixing
   read-vs-write ordering.
 
-The **Frobenius refinement** samples refined points
-`r' = r^3 / c` (with `c = 1 + r + r^2`, `C = prod c_h`) so the one-hot
-check runs at points algebraically independent of the value points — the
-Delta* argument — and every component's claims are placed at exactly
-the points the verifier can re-derive.
+The **mirror one-hot check** (Hotwire, ePrint 2026/3226 §4, Lemma
+4.1) replaces the Frobenius-refined Δ\* argument: a component's
+one-hotness is certified by `ẽ(r)·ẽ(r̄) = π_w(r)` at a random point
+`r` with `r̄ = 1 + r` and `π_w(r) = Π_h r_h(1+r_h)` — a polynomial
+identity that pins every entry (no booleanity side condition),
+rejects the all-zero component (the claim `π_w(r)` is nonzero), and
+needs no resampling (`Δ*`'s `c_h = 1+r_h+r_h² ≠ 0` degenerate case is
+gone). All components of one instance share a single batched degree-3
+sum-check (`Σ_j eq(ρ,j)·Σ_q α_q·Â_q(r_q,j)·Â_q(r̄_q,j) = Σ_q α_q·π_q`,
+Lemma 4.2), and the separate sum-to-one argument the homogeneous Δ\*
+needed is deleted.
 
 ## BinaryTwist (`twist.rs`)
 
@@ -44,11 +50,11 @@ the claim is that the fetched values equal the ROM's. The
 **Phi-combination sum-check** proves the combination over the address
 cube with the alpha_0 sum-forcing trick (the non-emptiness term), the
 full-address `F(k) = prod G_i(k^{(i)})` dense factor, and the
-**Delta\* one-hot sumcheck** (`[eq x A^3] + [C x eq x A']`, degree 4)
-certifying the fetch one-hot components. Address virtualization turns
-the terminal claim into the product of per-component claims, which is
-what lets one committed `fetch-ra` component serve the bus, the pc, and
-all four selector checks.
+**batched mirror one-hot sum-check** (`eq x A_q x Ā_q`, degree 3, one
+shared run per instance) certifying the fetch one-hot components.
+Address virtualization turns the terminal claim into the product of
+per-component claims, which is what lets one committed `fetch-ra`
+component serve the bus, the pc, and all four selector checks.
 
 ## The discharge helpers (`discharge.rs`)
 

@@ -1,5 +1,94 @@
 # Changelog
 
+## 0.17.0 — the Hotwire release: the batched mirror one-hot check replaces Δ* + sum-to-one
+
+The one-hot layer of `magnetar-memory` — the Frobenius-refined Δ\*
+collision check plus the separate sum-to-one (st1) argument — is
+replaced by the **mirror one-hot check** of Hotwire (Dao–Thaler–
+Wambsgans, ePrint 2026/3226, §4, Lemmas 4.1–4.2), in the paper's
+batched form: all components of one instance share ONE degree-3
+sum-check, and the st1 argument is deleted outright (the mirror
+identity's nonzero claim `Σ_q α_q·π_wq(r_q)` rejects the all-zero
+component directly — the defect Δ\*'s homogeneity hid). The full
+contributions map — including the two paper items that do not apply to
+a single-trace architecture, with their migration paths — is
+[`docs/HOTWIRE.md`](docs/HOTWIRE.md).
+
+### The batched mirror check (`magnetar-memory`)
+
+Per component `q`: sample a mirror point `r_q`, set `r̄_q = 1 + r_q`
+(no resampling — Δ\*'s `c_h = 1+r_h+r_h² = 0` degenerate case is gone
+entirely), and prove over the shared cycle cube
+
+```text
+Σ_j eq(ρ, j) · Σ_q α_q · Â_q(r_q, j) · Â_q(r̄_q, j) = Σ_q α_q · π_wq(r_q)
+```
+
+* **Degree 4 → 3** (eq × Â × Ā against eq × Â³ + C·eq·Â′): 4 field
+  elements per round message instead of 5; the defect polynomial in the
+  mirror point drops from degree `3w` to `2w`.
+* **The kernel**: 4 CLMULs + 3 weighted CLMULs per (position,
+  component) — `a0·b0`, `a0·b1 + a1·b0`, `(a0+a1)·(b0+b1)` and their
+  eq weights — against the Δ\* pair-cube's ~12; the suffix eq table
+  and the fold pass are shared across the whole batch. Messages
+  byte-identical to the dense engine's (the
+  `onehot_linear_matches_dense` cross-validation now runs every batch
+  shape `Q ∈ {1, 2, 3}`).
+* **st1 deleted**: `prove_st1_linear` and its engine cross-check are
+  gone; `TwistProof`/`TwistPcsClaims` lose their `st1` fields; the
+  register Twist proves one batched check over its 3 components and
+  the RAM Twist one over its 2 (the bytecode Shout's fetch components
+  batch the same way).
+* **Soundness strictly better on every term**: register Twist
+  `(90 + 21n)/|F| → (39 + 4n)/|F|`; RAM `(80 + 14n)/|F| → (34 +
+  4n)/|F|`; the Shout's `(30 + 5n)/|F| → (21 + 4n)/|F|` — each with
+  one fewer sub-protocol and no resampling loop. New tests pin the
+  Lemma 4.1 characterization itself (`mirror_identity_characterizes_
+  one_hot`: one-hot passes at every point; all-zero, collisions, and
+  non-bit entries all fail at a random point) and the batched
+  separation (`mirror_batch_rejects_bad_components`).
+
+### Two wrap soundness fixes the new transcripts exposed
+
+The mirror check's different challenge stream re-sampled the
+dual-rate wrap's consistency positions, which exposed two latent bugs
+in pre-existing code (the old transcript never drew the triggering
+shapes; both are now fixed and regression-tested):
+
+* **`verify_multi_batched` copath overwrite** (`magnetar-hash`): when
+  two revealed groups are siblings of each other, the copath's
+  committed leaf digest was inserted over the freshly hashed revealed
+  values — leaving those groups' values unbound to the root, so a
+  tamper at any unsampled position of a sibling-adjacent group derived
+  the original root and passed. Fix: insertion order — copath first,
+  group digests second. Regression:
+  `multi_batched_binds_sibling_adjacent_groups` tampers every
+  unsampled position of every revealed group.
+* **Prover-chosen spot-check positions** (`magnetar-zkvm::wrap`):
+  `verify_wrap` took the consistency indices from the proof instead of
+  re-deriving them from the transcript (the ring switch re-derives its
+  queries; the wrap did not), so a prover could compare the two
+  commitments exactly where they agree. The verifier now replays the
+  prover's interleaved `challenge_index`/`absorb` schedule and checks
+  each position.
+
+### Measured (the 2-vCPU development container, cpi=1, five runs per cell)
+
+| T | 0.16.0 cycles/s | 0.17.0 cycles/s | speedup | proof before → after |
+|---|---|---|---|---|
+| 2^10 | 9,958 | 10,296 | +3.4% | 388.7 → 380.6 KiB |
+| 2^11 | 11,037 | 11,450 | +3.7% | 434.6 → 426.0 KiB |
+| 2^12 | 11,315 | 12,174 | +7.6% | 483.0 → 473.9 KiB |
+| 2^13 | 11,534 | 12,603 | +9.3% | 533.9 → 524.2 KiB |
+
+The phase anatomy at 2^12 (MAGNETAR_TIME=1): the one-hot layer
+(`tw-st1` + `tw-onehot`, both twists) **13.1 → 5.4 ms (−59%)**;
+end-to-end prove 370–403 → 340–351 ms; erc20-mixed-block 10,976 →
+11,081–11,184 cycles/s (that workload is dominated by constraint/PCS
+work the one-hot layer does not touch); the verifier unchanged
+(~14 ms). The full 237-test suite green, including the streaming
+ladder (2^14 across 2–64 segments proves and verifies).
+
 ## 0.13.0 — the eq-tensor release: suffix-only eq in the round window, fused eq materialization, parallel SIMD applications
 
 The first Phase-0 engine-algebra item of the deep-research report II

@@ -204,10 +204,24 @@ pub fn verify_wrap(
     let chunk_w = magnetar_pcs::eval::fold_tree_width(chunk_leaves);
     let deep_w = magnetar_pcs::eval::fold_tree_width(deep_leaves);
     let c = &wrap.consistency;
-    if c.indices.len() != WRAP_CONSISTENCY_QUERIES {
+    if c.indices.len() != WRAP_CONSISTENCY_QUERIES || c.values.len() != WRAP_CONSISTENCY_QUERIES {
         return Err("wrap: consistency count mismatch");
     }
-    for &i in &c.indices {
+    // Re-derive the sampled positions from the transcript, in the
+    // prover's interleaved schedule (challenge, absorb value, …): the
+    // spot-check's security is that the compared positions are
+    // Fiat–Shamir random — taking them from the proof would let a
+    // prover compare the two commitments exactly where they agree.
+    let mut indices = Vec::with_capacity(WRAP_CONSISTENCY_QUERIES);
+    for i in 0..WRAP_CONSISTENCY_QUERIES {
+        let pos = t.challenge_index(&format!("wrap-pos-{i}"), n_packed as u64) as usize;
+        if pos != c.indices[i] {
+            return Err("wrap: sampled position not the transcript-derived one");
+        }
+        indices.push(pos);
+        t.absorb_field(&format!("wrap-val-{i}"), &[c.values[i]]);
+    }
+    for &i in &indices {
         if i >= n_packed {
             return Err("wrap: position out of packed range");
         }
@@ -217,7 +231,7 @@ pub fn verify_wrap(
         &chunk_dom,
         chunk_leaves,
         chunk_w,
-        &c.indices,
+        &indices,
         &c.chunk_groups,
         &c.chunk_copath,
     )
@@ -230,7 +244,7 @@ pub fn verify_wrap(
         &deep_dom,
         deep_leaves,
         deep_w,
-        &c.indices,
+        &indices,
         &c.deep_groups,
         &c.deep_copath,
     )
@@ -242,17 +256,15 @@ pub fn verify_wrap(
     // groups (the sampled-position binding). The group lists are in
     // ascending index order, so each value's covering group is found by
     // its rank (binary search), not by its raw index.
-    let rank_of = |groups: &[usize], g: usize| -> Option<usize> {
-        groups.binary_search(&g).ok()
-    };
+    let rank_of = |groups: &[usize], g: usize| -> Option<usize> { groups.binary_search(&g).ok() };
     {
-        let mut gc: Vec<usize> = c.indices.iter().map(|&i| i / chunk_w).collect();
+        let mut gc: Vec<usize> = indices.iter().map(|&i| i / chunk_w).collect();
         gc.sort_unstable();
         gc.dedup();
-        let mut gd: Vec<usize> = c.indices.iter().map(|&i| i / deep_w).collect();
+        let mut gd: Vec<usize> = indices.iter().map(|&i| i / deep_w).collect();
         gd.sort_unstable();
         gd.dedup();
-        for (&i, &v) in c.indices.iter().zip(c.values.iter()) {
+        for (&i, &v) in indices.iter().zip(c.values.iter()) {
             let rg = rank_of(&gc, i / chunk_w).expect("group covered");
             if c.chunk_groups[rg][i % chunk_w] != v {
                 return Err("wrap: chunk group does not contain the value");
@@ -262,9 +274,6 @@ pub fn verify_wrap(
                 return Err("wrap: deep group does not contain the value");
             }
         }
-    }
-    for (i, &v) in c.values.iter().enumerate() {
-        t.absorb_field(&format!("wrap-val-{i}"), &[v]);
     }
     Ok(())
 }

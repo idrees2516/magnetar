@@ -348,12 +348,7 @@ impl Transcript {
     /// (little-endian) of a domain-separated digest of the current state,
     /// the label, and the nonce.
     pub fn pow_probe(&self, label: &str, nonce: u64) -> u64 {
-        let d = sha3_domain(&[
-            &self.state,
-            b"pow",
-            label.as_bytes(),
-            &nonce.to_le_bytes(),
-        ]);
+        let d = sha3_domain(&[&self.state, b"pow", label.as_bytes(), &nonce.to_le_bytes()]);
         u64::from_le_bytes(d[0..8].try_into().unwrap())
     }
 
@@ -397,9 +392,7 @@ impl Transcript {
                 if u64::from_le_bytes(d[0..8].try_into().unwrap()) < threshold {
                     break;
                 }
-                nonce = nonce
-                    .checked_add(1)
-                    .expect("pow nonce space exhausted");
+                nonce = nonce.checked_add(1).expect("pow nonce space exhausted");
             }
         }
         self.absorb_u64(label, nonce);
@@ -859,7 +852,11 @@ impl MerkleTree {
             .iter()
             .map(|&i| {
                 assert!(i < self.n_leaves, "multi-open index out of range");
-                if self.width == 1 { i } else { i / self.width }
+                if self.width == 1 {
+                    i
+                } else {
+                    i / self.width
+                }
             })
             .collect();
         groups.sort_unstable();
@@ -875,11 +872,13 @@ impl MerkleTree {
             }
         }
         let copath: Vec<(usize, usize)> = seen.into_iter().collect();
-        let siblings = copath
-            .iter()
-            .map(|&(l, pos)| self.levels[l][pos])
-            .collect();
-        MultiOpen { groups, group_digests, copath, siblings }
+        let siblings = copath.iter().map(|&(l, pos)| self.levels[l][pos]).collect();
+        MultiOpen {
+            groups,
+            group_digests,
+            copath,
+            siblings,
+        }
     }
 
     /// Verify a batched multi-opening for VALUE indices: the caller
@@ -918,8 +917,7 @@ impl MerkleTree {
             }
         }
         // The expected group set (ascending, dedup).
-        let mut want_groups: Vec<usize> =
-            value_indices.iter().map(|&i| i / width).collect();
+        let mut want_groups: Vec<usize> = value_indices.iter().map(|&i| i / width).collect();
         want_groups.sort_unstable();
         want_groups.dedup();
         if group_values.len() != want_groups.len() {
@@ -945,9 +943,25 @@ impl MerkleTree {
         if copath.len() != want_copath.len() {
             return Err("multi: copath length mismatch");
         }
-        // Hash the revealed groups into the leaf level.
+        // Reconstruct the root from the revealed values.
+        //
+        // Insertion order is a soundness-critical detail: a copath entry
+        // can land ON a revealed group's position exactly when two
+        // revealed groups are siblings of each other (the sibling of a
+        // revealed group `g` is `g ^ 1`, which is itself revealed). The
+        // freshly hashed group digest — computed from the revealed
+        // VALUES — must win there: writing the copath's committed digest
+        // over it would leave those groups' revealed values completely
+        // unbound to the root (a tamper at any unsampled position of a
+        // sibling-adjacent revealed group would then derive the original
+        // root and pass). The copath is therefore inserted FIRST and the
+        // group digests SECOND, overwriting at exactly those colliding
+        // positions.
         let mut known: std::collections::BTreeMap<(usize, usize), [u8; DIGEST]> =
             std::collections::BTreeMap::new();
+        for (k, &(l, pos)) in want_copath.iter().enumerate() {
+            known.insert((l, pos), copath[k]);
+        }
         for (gi, &g) in want_groups.iter().enumerate() {
             if group_values[gi].len() != width {
                 return Err("multi: group width mismatch");
@@ -955,13 +969,9 @@ impl MerkleTree {
             let d = if width == 1 {
                 LeafHashPrefix::new(domain, n_values).hash(g, group_values[gi][0])
             } else {
-                BatchedLeafHashPrefix::new(domain, n_values, width)
-                    .hash_group(g, &group_values[gi])
+                BatchedLeafHashPrefix::new(domain, n_values, width).hash_group(g, &group_values[gi])
             };
             known.insert((0, g), d);
-        }
-        for (k, &(l, pos)) in want_copath.iter().enumerate() {
-            known.insert((l, pos), copath[k]);
         }
         // Reconstruct upward.
         for lvl in 0..depth {
@@ -1056,6 +1066,67 @@ mod tests {
         assert_ne!(e1, e2);
     }
 
+    /// The batched multi-open must bind revealed VALUES to the root even
+    /// when two revealed groups are siblings of each other (the wrap's
+    /// spot-check shape, exposed by the Hotwire mirror check's new
+    /// transcripts: groups [0, 1, 2, 4, 5, …] contain the sibling pairs
+    /// 0/1 and 4/5). A copath entry lands exactly on such a group's
+    /// position — the freshly hashed group digest must win there, or a
+    /// tamper at any unsampled position of a sibling-adjacent group
+    /// derives the original root and passes. This is the regression test
+    /// for the insertion-order fix (copath first, group digests second).
+    #[test]
+    fn multi_batched_binds_sibling_adjacent_groups() {
+        let domain = "magnetar/level/0";
+        let n = 4096usize;
+        let values: Vec<magnetar_field::Gf128> = (0..n)
+            .map(|i| magnetar_field::Gf128((i as u128) * 0x9E3779B97F4A7C15))
+            .collect();
+        let w = 8usize;
+        let tree = MerkleTree::build_batched(domain, &values, w);
+        // Indices whose covering groups include the sibling pairs 0/1
+        // and 4/5 (the shape that triggered the original regression).
+        let indices = vec![8usize, 41, 118, 42, 116, 39, 115, 79, 1, 43, 96, 19, 40, 4];
+        let mo = tree.open_multi(&indices);
+        let groups: Vec<Vec<magnetar_field::Gf128>> = mo
+            .groups
+            .iter()
+            .map(|&g| values[g * w..g * w + w].to_vec())
+            .collect();
+        let root = tree.root();
+        let r0 = MerkleTree::verify_multi_batched(domain, n, w, &indices, &groups, &mo.siblings)
+            .expect("honest multi-open verifies");
+        assert_eq!(r0, root, "honest root matches");
+        // Tamper at an UNSAMPLED position (0) of a sibling-adjacent
+        // revealed group (0): the root reconstruction must reject.
+        let mut bad = groups.clone();
+        bad[0][0] += magnetar_field::ONE;
+        let r1 = MerkleTree::verify_multi_batched(domain, n, w, &indices, &bad, &mo.siblings);
+        assert!(
+            r1.is_err() || r1.unwrap() != root,
+            "a tampered sibling-adjacent group must break the root"
+        );
+        // And the same at every group's unsampled positions.
+        for gi in 0..groups.len() {
+            for pos in 0..w {
+                if indices
+                    .iter()
+                    .any(|&i| i / w == mo.groups[gi] && i % w == pos)
+                {
+                    continue; // sampled — the containment layer binds it
+                }
+                let mut bad = groups.clone();
+                bad[gi][pos] += magnetar_field::ONE;
+                let r =
+                    MerkleTree::verify_multi_batched(domain, n, w, &indices, &bad, &mo.siblings);
+                assert!(
+                    r.is_err() || r.unwrap() != root,
+                    "tamper at group {gi} position {pos} must break the root"
+                );
+            }
+        }
+    }
+
     #[test]
     fn merkle_open_verify() {
         use magnetar_field::Gf128;
@@ -1104,7 +1175,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod multi_open_tests {
     use super::*;
@@ -1114,7 +1184,9 @@ mod multi_open_tests {
         let mut rng_val = 0x9E3779B97F4A7C15u128;
         let values: Vec<Gf128> = (0..n)
             .map(|i| {
-                rng_val = rng_val.wrapping_mul(0x2545F4914F6DD1BE).wrapping_add(i as u128);
+                rng_val = rng_val
+                    .wrapping_mul(0x2545F4914F6DD1BE)
+                    .wrapping_add(i as u128);
                 Gf128(rng_val)
             })
             .collect();
@@ -1141,7 +1213,9 @@ mod multi_open_tests {
             // Deterministic pseudo-random query indices (distinct modulo n).
             let mut acc = 0x1234_5678_9abc_def0u64;
             let idx = |k: usize| -> usize {
-                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 + k as u64);
+                acc = acc
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407 + k as u64);
                 (acc >> 33) as usize % n
             };
             let indices: Vec<usize> = (0..q).map(idx).collect();
@@ -1153,7 +1227,12 @@ mod multi_open_tests {
                 .map(|&g| values[g * width..g * width + width].to_vec())
                 .collect();
             let root = MerkleTree::verify_multi_batched(
-                "multi-test", n, width, &indices, &group_values, &mo.siblings,
+                "multi-test",
+                n,
+                width,
+                &indices,
+                &group_values,
+                &mo.siblings,
             )
             .expect("multi-open verifies");
             assert_eq!(root, tree.root(), "root match (n={n})");
@@ -1165,7 +1244,11 @@ mod multi_open_tests {
                 assert_eq!(r2, tree.root());
             }
             // The compression: union copath digests <= q * depth.
-            let depth = if n / width == 1 { 0 } else { (n / width).trailing_zeros() as usize };
+            let depth = if n / width == 1 {
+                0
+            } else {
+                (n / width).trailing_zeros() as usize
+            };
             let separate = q * depth;
             assert!(
                 mo.siblings.len() <= separate,
@@ -1196,20 +1279,36 @@ mod multi_open_tests {
             .iter()
             .map(|&g| values[g * 8..g * 8 + 8].to_vec())
             .collect();
-        assert!(MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &group_values, &mo.siblings).is_ok());
+        assert!(MerkleTree::verify_multi_batched(
+            "multi-test",
+            1024,
+            8,
+            &indices,
+            &group_values,
+            &mo.siblings
+        )
+        .is_ok());
         // 1. A wrong group value.
         let mut gv2 = group_values.clone();
         gv2[0][0] += magnetar_field::ONE;
         // A wrong revealed group derives a different root (not an error).
-        let rg2 = MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &gv2, &mo.siblings)
-            .expect("reconstruction completes");
+        let rg2 =
+            MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &gv2, &mo.siblings)
+                .expect("reconstruction completes");
         assert_ne!(rg2, tree.root(), "the tampered root must differ");
         // 2. A wrong sibling digest: the reconstruction still completes
         // (every position accounted for) but derives a DIFFERENT root.
         let mut copath2 = mo.siblings.clone();
         copath2[0] = [7u8; DIGEST];
-        let r2 = MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &group_values, &copath2)
-            .expect("reconstruction completes");
+        let r2 = MerkleTree::verify_multi_batched(
+            "multi-test",
+            1024,
+            8,
+            &indices,
+            &group_values,
+            &copath2,
+        )
+        .expect("reconstruction completes");
         assert_ne!(r2, tree.root(), "the tampered root must differ");
         // 3. A reordered copath (positions recomputed — mismatch).
         // 3. A wrong copath length.
@@ -1218,17 +1317,52 @@ mod multi_open_tests {
             copath3.swap(0, 1); // same length, different order: the
                                 // positions are derived, so a swap changes
                                 // which digest lands where — a different root.
-            let r3 = MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &group_values, &copath3)
-                .expect("reconstruction completes");
-            assert_ne!(r3, tree.root(), "the swapped copath must derive a different root");
+            let r3 = MerkleTree::verify_multi_batched(
+                "multi-test",
+                1024,
+                8,
+                &indices,
+                &group_values,
+                &copath3,
+            )
+            .expect("reconstruction completes");
+            assert_ne!(
+                r3,
+                tree.root(),
+                "the swapped copath must derive a different root"
+            );
         }
         copath3.truncate(copath3.len() - 1);
-        assert!(MerkleTree::verify_multi_batched("multi-test", 1024, 8, &indices, &group_values, &copath3).is_err());
+        assert!(MerkleTree::verify_multi_batched(
+            "multi-test",
+            1024,
+            8,
+            &indices,
+            &group_values,
+            &copath3
+        )
+        .is_err());
         // 4. An out-of-range index.
         let bad_idx: Vec<usize> = vec![3, 100, 5000];
-        assert!(MerkleTree::verify_multi_batched("multi-test", 1024, 8, &bad_idx, &group_values, &mo.siblings).is_err());
+        assert!(MerkleTree::verify_multi_batched(
+            "multi-test",
+            1024,
+            8,
+            &bad_idx,
+            &group_values,
+            &mo.siblings
+        )
+        .is_err());
         // 5. The multi-open of a DIFFERENT index set against this proof.
         let other: Vec<usize> = vec![5, 200];
-        assert!(MerkleTree::verify_multi_batched("multi-test", 1024, 8, &other, &group_values, &mo.siblings).is_err());
+        assert!(MerkleTree::verify_multi_batched(
+            "multi-test",
+            1024,
+            8,
+            &other,
+            &group_values,
+            &mo.siblings
+        )
+        .is_err());
     }
 }

@@ -1,7 +1,9 @@
 //! # magnetar-memory
 //!
 //! BinaryTwist and BinaryShout (paper §4.4): Twist and Shout instantiated
-//! over binary fields, with the paper's **refined one-hotness check**.
+//! over binary fields, with the **mirror one-hotness check** of Hotwire
+//! (Dao–Thaler–Wambsgans, ePrint 2026/3226, §4, Lemma 4.1) — the batched
+//! form (§4.2, Lemma 4.2) that checks every component at once.
 //!
 //! ## Shared address representation
 //!
@@ -14,21 +16,39 @@
 //! `r̂a(r_k, r_j) = Π_i r̂ai(r_k^{(i)}, r_j)` — this is *address
 //! virtualization* (no separate sum-check needed).
 //!
-//! ## Refined one-hotness (Δ*)
+//! ## Mirror one-hotness (Hotwire Lemma 4.1)
 //!
-//! The verifier sets `s_h = r_h²` (Frobenius), computes
-//! `c_h = 1 + r_h + r_h²`, resamples `r'_h = r_h³ / c_h` (resampling `r` if
-//! any `c_h = 0`), `C(r) = Π_h c_h`, and checks
-//! `Σ_j eq(ρ, j)·Δ*(j; r) = 0` with
-//! `Δ*(j; r) = Â(r, j)³ + C(r)·Â(r', j)` —
-//! the Frobenius collapses the collision polynomial to two evaluations
-//! instead of three.
+//! A one-hot vector `1_y ∈ F^{2^w}` has multilinear extension
+//! `eq(y, ·)`, whose factors swap under `X ↦ 1−X`; hence
+//! `ẽ(X)·ẽ(1−X) = π_w(X) = Π_h X_h(1−X_h)` whatever `y` is, and unique
+//! factorization makes this identity *characteristic* of `±1_y`. In
+//! characteristic two signs vanish and the identity alone pins `e = 1_y`:
+//! it rejects the all-zero vector automatically (product `0 ≠ π_w(r)` for
+//! random `r`), so no separate Hamming-weight (sum-to-one) argument is
+//! needed — the Δ* collision check *plus* the sum-to-one check it replaces
+//! both collapse into it.
+//!
+//! Per component the check samples a mirror point `r`, sets
+//! `r̄_h = 1 + r_h`, and proves (one degree-3 sum-check over the cycles,
+//! `Σ_j eq(ρ, j)·Â(r, j)·Â(r̄, j) = π_w(r)`) — against Δ*'s degree-4
+//! sum-check this drops the round message from 5 to 4 field elements,
+//! the point-degree from `3w` to `2w`, the per-position kernel cost from
+//! ~12 to ~7 CLMULs, and the resampling loop (`c_h = 1+r_h+r_h² = 0`)
+//! entirely: `r̄` is always defined.
+//!
+//! ## Batched across components (Hotwire Lemma 4.2)
+//!
+//! All `Q` components of one instance share a single degree-3 sum-check
+//! over the cycle cube, separated by random coefficients `α_q`:
+//! `Σ_j eq(ρ, j)·Σ_q α_q·Â_q(r_q, j)·Â_q(r̄_q, j) = Σ_q α_q·π_{w_q}(r_q)`.
+//! The distinct `α_q` keep component defects from cancelling, and the
+//! shared rounds save `Q−1` sum-checks of transcript traffic.
 //!
 //! ## BinaryShout (read-only)
 //!
 //! The Φ-combination check (α₀ sum-forcing included) over the address
 //! space, exactly as §4.4: one identity checks every address-bit and value
-//! claim at once, and forces `Σ_k ra(k, j) = 1`, which with the collision
+//! claim at once, and forces `Σ_k ra(k, j) = 1`, which with the mirror
 //! check gives Hamming weight exactly one.
 //!
 //! ## BinaryTwist (mutable, p reads + one write)
@@ -36,9 +56,11 @@
 //! The three identities of §4.4: reconstruction
 //! `V̂al = M̂₀ + Σ_{j'} LT(j',j)·ŵfa·Înc`, read values
 //! `r̂v_s = Σ_k r̂a_s·V̂al`, and write value
-//! `ŵv = Σ_k ŵfa·(V̂al + Înc)`, plus the separate sum-to-one argument (the identities are homogeneous,
-//! so an all-zero address must be ruled out explicitly). The sum-checks run
-//! over the joint (address, value-bit, cycle) spaces as in the paper.
+//! `ŵv = Σ_k ŵfa·(V̂al + Înc)`. The identities are homogeneous, but the
+//! mirror check is not — an all-zero address component fails it directly
+//! (`0 ≠ π_w(r)`), so the separate sum-to-one argument the Δ*-based
+//! BinaryTwist needed is gone. The sum-checks run over the joint
+//! (address, value-bit, cycle) spaces as in the paper.
 //!
 //! Implementation note: the prover materializes the `Val` history
 //! incrementally (`O(K·L·T)` time, same as the paper's prover work; the
@@ -184,57 +206,69 @@ impl AddressComponent {
     }
 }
 
-/// The refined one-hotness check for one component (paper §4.4):
-/// prove `Σ_j eq(ρ, j)·[Â(r, j)³ + C·Â(r', j)] = 0`.
+/// The batched mirror one-hotness proof for `Q ≥ 1` components
+/// (Hotwire §4, Lemmas 4.1–4.2): one degree-3 sum-check over the cycle
+/// cube proving
+/// `Σ_j eq(ρ, j)·Σ_q α_q·Â_q(r_q, j)·Â_q(r̄_q, j) = Σ_q α_q·π_{w_q}(r_q)`.
 ///
-/// Outputs the evaluation claims on `Â` at `(r, r*)` and `(r', r*)`, which
-/// the caller sends to the commitment layer (they are component claims).
+/// Per component `q` the mirror point `r_q` is sampled from the
+/// transcript and `r̄_q = 1 + r_q` derived (no resampling, no inversion:
+/// the identity holds at every point on honest rows, which is exactly what
+/// makes the Frobenius-refined Δ* points and their `c_h = 0` degenerate
+/// case unnecessary). The claim is nonzero — `π_w(r) = Π_h r_h(1+r_h)` —
+/// so an all-zero component fails outright (the Δ*-based check was
+/// homogeneous and needed the separate sum-to-one argument).
+///
+/// Outputs the per-component evaluation claims on `Â_q` at
+/// `(r_q, r*)` and `(r̄_q, r*)`, which the caller sends to the commitment
+/// layer (they are component claims).
 #[derive(Clone, Debug)]
 pub struct OneHotProof {
-    /// Sum-check round messages (degree 4: eq × Â³).
+    /// The sampled mirror points `r_q`, one per component (public: the
+    /// verifier recomputes them from the transcript and checks equality).
+    pub r: Vec<Vec<Gf128>>,
+    /// Sum-check round messages (degree 3: eq × R × R̄ — 4 coefficients
+    /// per round, against Δ*'s 5).
     pub rounds: Vec<Vec<Gf128>>,
-    /// Claimed `Â(r, r*)`.
-    pub v_at_r: Gf128,
-    /// Claimed `Â(r', r*)`.
-    pub v_at_rp: Gf128,
-    /// The sampled address point `r` and resampled `r'` (public, verifier
-    /// recomputes).
-    pub r: Vec<Gf128>,
-    pub r_prime: Vec<Gf128>,
-    /// The product `C(r)`.
-    pub c_product: Gf128,
+    /// Claimed `Â_q(r_q, r*)` per component, in component order.
+    pub v_at_r: Vec<Gf128>,
+    /// Claimed `Â_q(r̄_q, r*)` per component, in component order.
+    pub v_at_rbar: Vec<Gf128>,
 }
 
-/// Sample the Frobenius-refined points `(r, r')` and `C(r)`.
-///
-/// Resamples `r` (up to a bound) if some `c_h = 0`.
-pub fn sample_refined_points(
+/// The mirror point of `r`: `r̄_h = 1 + r_h` (characteristic two).
+#[inline]
+pub fn mirror_point(r: &[Gf128]) -> Vec<Gf128> {
+    r.iter().map(|&x| x + magnetar_field::ONE).collect()
+}
+
+/// The mirror constant `π_w(r) = Π_h r_h·(1 + r_h)` — the product the
+/// one-hot identity forces. Zero only if some `r_h ∈ {0, 1}`, i.e. with
+/// probability `w·2^{-127}` for a uniform point over `GF(2^128)`.
+#[inline]
+pub fn mirror_pi(r: &[Gf128]) -> Gf128 {
+    use magnetar_field::{mul, ONE};
+    r.iter().fold(ONE, |acc, &x| mul(acc, mul(x, x + ONE)))
+}
+
+/// Sample the batched mirror points `(r_0, …, r_{Q−1})` and batching
+/// coefficients `(α_0, …, α_{Q−1})` from the transcript, in the protocol's
+/// fixed order. Deterministic, no rejection sampling — the mirror identity
+/// needs no `c_h = 1 + r_h + r_h² ≠ 0` side condition.
+pub fn sample_mirror_points(
     t: &mut magnetar_hash::Transcript,
-    addr_vars: usize,
-) -> (Vec<Gf128>, Vec<Gf128>, Gf128) {
-    use magnetar_field::{inv, mul, square, ONE, ZERO};
-    let (mut r, mut r_prime);
-    let mut c_product;
-    loop {
-        r = t.challenge_field_vec("onehot-r", addr_vars);
-        let mut ok = true;
-        r_prime = Vec::with_capacity(addr_vars);
-        c_product = ONE;
-        for &rh in &r {
-            let ch = ONE + rh + square(rh);
-            if ch == ZERO {
-                ok = false;
-                break;
-            }
-            // r'_h = r_h^3 / c_h.
-            let r3 = mul(square(rh), rh);
-            r_prime.push(mul(r3, inv(ch)));
-            c_product = mul(c_product, ch);
-        }
-        if ok {
-            return (r, r_prime, c_product);
-        }
-    }
+    widths: &[usize],
+    label: &str,
+) -> (Vec<Vec<Gf128>>, Vec<Gf128>) {
+    let r: Vec<Vec<Gf128>> = widths
+        .iter()
+        .enumerate()
+        .map(|(q, &w)| t.challenge_field_vec(&format!("{label}-r-{q}"), w))
+        .collect();
+    let alphas: Vec<Gf128> = (0..widths.len())
+        .map(|q| t.challenge_field(&format!("{label}-alpha-{q}")))
+        .collect();
+    (r, alphas)
 }
 
 #[cfg(test)]

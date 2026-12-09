@@ -2,9 +2,12 @@
 //!
 //! One Φ-combination sum-check over the address space checks every
 //! address-bit claim and every value claim at once, and — through the
-//! non-zero `α₀` — forces `Σ_k ra(k, r_cycle) = 1`, which together with the
-//! Δ* collision check gives Hamming weight exactly one (the paper's
-//! "BinaryShout therefore needs no separate non-emptiness check").
+//! non-zero `α₀` — forces `Σ_k ra(k, r_cycle) = 1`, which together with
+//! the mirror one-hotness check gives Hamming weight exactly one (the
+//! paper's "BinaryShout therefore needs no separate non-emptiness
+//! check"; the mirror check — Hotwire Lemma 4.1 — now provides the
+//! collision side too, and the batched form checks all components at
+//! once).
 //!
 //! Address virtualization: the terminal full-address claim equals the
 //! product of the per-component claims
@@ -12,7 +15,7 @@
 //! agreeing on the Boolean cube), so the verifier checks the product
 //! identity directly and the component claims go to the commitment layer.
 
-use crate::{sample_refined_points, AddressComponent, OneHotProof};
+use crate::{mirror_point, sample_mirror_points, AddressComponent, OneHotProof};
 use magnetar_field::{mul, Gf128, ONE, ZERO};
 use magnetar_hash::Transcript;
 use magnetar_sumcheck::{
@@ -58,8 +61,9 @@ pub struct ShoutProof {
     pub phi_rounds: Vec<Vec<Gf128>>,
     /// Address-virtualization claims `r̂a_i(r_addr^{(i)}, r_cycle)`.
     pub component_claims: Vec<Gf128>,
-    /// Δ* one-hotness proofs, one per component.
-    pub onehot: Vec<OneHotProof>,
+    /// The batched mirror one-hotness proof (all components at once,
+    /// Hotwire §4.2).
+    pub onehot: OneHotProof,
 }
 
 /// Sample the combination coefficients (α₀ non-zero via resampling).
@@ -183,12 +187,13 @@ pub fn prove_shout(
     for (i, v) in component_claims.iter().enumerate() {
         t.absorb_field(&format!("shout-comp-{i}"), &[*v]);
     }
-    // Δ* one-hotness per component.
-    let mut onehot = Vec::with_capacity(d);
-    for (i, comp) in components.iter().enumerate() {
-        let (oh, _) = prove_onehot(comp, &comp_addrs[i], t, &format!("shout-onehot-{i}"));
-        onehot.push(oh);
-    }
+    // The batched mirror one-hotness for all components at once
+    // (Hotwire §4.2: one degree-3 sum-check over the cycle cube).
+    let (onehot, _) = prove_onehot_batched(
+        &components.iter().zip(comp_addrs.iter()).collect::<Vec<_>>(),
+        t,
+        "shout-onehot",
+    );
     ShoutProof {
         phi_rounds,
         component_claims,
@@ -196,33 +201,46 @@ pub fn prove_shout(
     }
 }
 
-/// Prove the Δ* one-hotness for one component:
-/// `Σ_j eq(ρ, j)·[Â(r, j)³ + C·Â(r', j)] = 0`.
-/// Returns the proof and the final **cycle point** (for the caller to
-/// place the two evaluation claims on the component).
+/// Prove the batched mirror one-hotness for a set of components:
+/// `Σ_j eq(ρ, j)·Σ_q α_q·Â_q(r_q, j)·Â_q(r̄_q, j) = Σ_q α_q·π_wq(r_q)`.
+/// Returns the proof and the final **cycle point** `r*` (for the caller
+/// to place the per-component evaluation claims at `(r_q, r*)` and
+/// `(r̄_q, r*)`).
 ///
-/// The sum-check core runs the **weight-hoisted pair-cube kernel**
-/// (`crate::linear::prove_onehot_linear`, the 587 many-multilinear-products
-/// discipline): round messages byte-identical to the dense engine's, at
-/// ~12 CLMULs per position instead of ~21.
-pub fn prove_onehot(
-    comp: &AddressComponent,
-    addr: &[usize],
+/// The sum-check core runs the **weight-hoisted batched kernel**
+/// (`crate::linear::prove_onehot_batched_linear`): one fold pass and one
+/// suffix eq table shared by all components, at 4+3 CLMULs per
+/// (position, component) against the Δ* pair-cube's ~12.
+pub fn prove_onehot_batched(
+    comps: &[(&AddressComponent, &Vec<usize>)],
     t: &mut Transcript,
     label: &str,
 ) -> (OneHotProof, Vec<Gf128>) {
-    let (r, r_prime, c_product) = sample_refined_points(t, comp.addr_vars);
-    let rho = t.challenge_field_vec(&format!("{label}-rho"), comp.cycle_vars);
-    let row_r = comp.row_at_sparse(&r, addr);
-    let row_rp = comp.row_at_sparse(&r_prime, addr);
-    crate::linear::prove_onehot_linear(
-        &row_r, &row_rp, &rho, &r, &r_prime, c_product, label, t,
+    let q = comps.len();
+    debug_assert!(q >= 1);
+    let widths: Vec<usize> = comps.iter().map(|(c, _)| c.addr_vars).collect();
+    let (r_points, alphas) = sample_mirror_points(t, &widths, label);
+    let rho = t.challenge_field_vec(&format!("{label}-rho"), comps[0].0.cycle_vars);
+    let rows: Vec<Vec<Gf128>> = comps
+        .iter()
+        .zip(r_points.iter())
+        .map(|((c, addr), r)| c.row_at_sparse(r, addr))
+        .collect();
+    let rows_bar: Vec<Vec<Gf128>> = comps
+        .iter()
+        .zip(r_points.iter())
+        .map(|((c, addr), r)| c.row_at_sparse(&mirror_point(r), addr))
+        .collect();
+    let rows_ref: Vec<&[Gf128]> = rows.iter().map(|v| v.as_slice()).collect();
+    let bars_ref: Vec<&[Gf128]> = rows_bar.iter().map(|v| v.as_slice()).collect();
+    crate::linear::prove_onehot_batched_linear(
+        &rows_ref, &bars_ref, &rho, &r_points, &alphas, label, t,
     )
 }
 
 /// Verify a BinaryShout proof. Returns the component evaluation claims the
-/// commitment layer must prove (Φ virtualization claims and the Δ*
-/// claims), or an error.
+/// commitment layer must prove (Φ virtualization claims and the mirror
+/// one-hotness claims), or an error.
 pub fn verify_shout(
     inst: &ShoutInstance,
     d: usize,
@@ -232,7 +250,7 @@ pub fn verify_shout(
     let a = inst.a;
     let ad = a / d;
     let c = inst.val.len();
-    if proof.component_claims.len() != d || proof.onehot.len() != d {
+    if proof.component_claims.len() != d {
         return Err("shout: component count mismatch");
     }
     let (alpha0, alphas, gammas) = sample_coeffs(t, a, c);
@@ -262,16 +280,15 @@ pub fn verify_shout(
     for (i, val) in proof.component_claims.iter().enumerate() {
         t.absorb_field(&format!("shout-comp-{i}"), &[*val]);
     }
-    // Δ* verification per component.
+    // The batched mirror one-hotness verification.
     let mut claims = Vec::new();
-    for (i, oh) in proof.onehot.iter().enumerate() {
-        verify_onehot(oh, t, &format!("shout-onehot-{i}"))?;
-        for k in 0..2 {
-            let (ra, val) = if k == 0 {
-                (&oh.r, oh.v_at_r)
-            } else {
-                (&oh.r_prime, oh.v_at_rp)
-            };
+    let cyc_pt = verify_onehot_batched(&proof.onehot, t, "shout-onehot")?;
+    for (i, r_q) in proof.onehot.r.iter().enumerate() {
+        for (k, (ra, val)) in [
+            (0usize, (r_q, proof.onehot.v_at_r[i])),
+            (1, (&mirror_point(r_q), proof.onehot.v_at_rbar[i])),
+        ] {
+            let _ = k;
             claims.push(ComponentEval {
                 component: i,
                 r_addr: ra.clone(),
@@ -280,6 +297,7 @@ pub fn verify_shout(
             });
         }
     }
+    let _ = cyc_pt;
     // The Φ component claims at (slice, r_cycle).
     for (i, &val) in proof.component_claims.iter().enumerate() {
         let slice: Vec<Gf128> = (0..ad).map(|b| r_addr[i * ad + b]).collect();
@@ -293,39 +311,57 @@ pub fn verify_shout(
     Ok(claims)
 }
 
-/// Verify one Δ* proof: replays the sum-check and returns the final
-/// **cycle point** (the challenges, in binding order) — the caller needs
-/// it to place the two evaluation claims on the committed component.
-pub fn verify_onehot(
+/// Verify one batched mirror one-hotness proof: replays the transcript
+/// schedule (per-component points `r_q`, coefficients `α_q`, then `ρ`),
+/// recomputes the nonzero claim `Σ_q α_q·π_wq(r_q)`, and replays the
+/// degree-3 sum-check (a single `eq × R_q × R̄_q` term per component).
+/// Returns the final **cycle point** (the challenges, in binding order) —
+/// the caller needs it to place the per-component evaluation claims on
+/// the committed components.
+pub fn verify_onehot_batched(
     oh: &OneHotProof,
     t: &mut Transcript,
     label: &str,
 ) -> Result<Vec<Gf128>, &'static str> {
-    let (r, r_prime, c_product) = sample_refined_points(t, oh.r.len());
-    if r != oh.r || r_prime != oh.r_prime || c_product != oh.c_product {
-        return Err("onehot: refined points mismatch");
+    let q = oh.r.len();
+    if q == 0 || oh.v_at_r.len() != q || oh.v_at_rbar.len() != q {
+        return Err("onehot: component count mismatch");
     }
-    let rho = t.challenge_field_vec(&format!("{label}-rho"), oh.rounds.len());
+    let widths: Vec<usize> = oh.r.iter().map(|r| r.len()).collect();
+    let (r_points, alphas) = sample_mirror_points(t, &widths, label);
+    if r_points != oh.r {
+        return Err("onehot: mirror points mismatch");
+    }
+    let n = oh.rounds.len();
+    let rho = t.challenge_field_vec(&format!("{label}-rho"), n);
+    // The nonzero claim: Σ_q α_q·π_wq(r_q) — inhomogeneous by design, so
+    // the all-zero component cannot satisfy it (Hotwire Lemma 4.1).
+    let mut claim = ZERO;
+    for (qq, &a) in alphas.iter().enumerate() {
+        claim += mul(a, crate::mirror_pi(&r_points[qq]));
+    }
+    // One degree-3 term per component: α_q · eq(ρ, j) · R_q · R̄_q, with
+    // dense factors interleaved [R_0, R̄_0, R_1, R̄_1, …].
     let pub_eq: Vec<Box<dyn magnetar_sumcheck::public::PublicFactor + Send + Sync>> =
         vec![Box::new(EqFactor::new(rho))];
-    let terms = vec![
-        Term {
-            coeff: ONE,
-            dense: vec![0, 0, 0],
+    let terms: Vec<Term> = (0..q)
+        .map(|qq| Term {
+            coeff: alphas[qq],
+            dense: vec![2 * qq, 2 * qq + 1],
             public: vec![0],
-        },
-        Term {
-            coeff: c_product,
-            dense: vec![1],
-            public: vec![0],
-        },
-    ];
-    let nv = oh.rounds.len();
-    let mut v = SumcheckVerifier::new(nv, ZERO, &pub_eq, terms, BindOrder::Increasing);
+        })
+        .collect();
+    let mut v = SumcheckVerifier::new(n, claim, &pub_eq, terms, BindOrder::Increasing);
     for msg in &oh.rounds {
         v.round_capturing(&magnetar_sumcheck::RoundMsg(msg.clone()), t, label)?;
     }
-    v.finish(&[oh.v_at_r, oh.v_at_rp])
+    // Terminal claims in dense-factor order: R_q, then R̄_q, per component.
+    let mut finish_claims = Vec::with_capacity(2 * q);
+    for qq in 0..q {
+        finish_claims.push(oh.v_at_r[qq]);
+        finish_claims.push(oh.v_at_rbar[qq]);
+    }
+    v.finish(&finish_claims)
         .map_err(|_| "onehot: terminal failed")?;
     Ok(v.challenges().to_vec())
 }
@@ -404,9 +440,14 @@ mod tests {
         p.component_claims[0] += ONE;
         let mut tv = Transcript::new("shout", &[b"t"]);
         assert!(verify_shout(&inst, d, &p, &mut tv).is_err());
-        // Tamper: one-hot message.
+        // Tamper: one-hot message (any round of the batched proof).
         let mut p = proof.clone();
-        p.onehot[0].rounds[0][1] += ONE;
+        p.onehot.rounds[0][1] += ONE;
+        let mut tv = Transcript::new("shout", &[b"t"]);
+        assert!(verify_shout(&inst, d, &p, &mut tv).is_err());
+        // Tamper: a one-hot terminal claim.
+        let mut p = proof.clone();
+        p.onehot.v_at_r[0] += ONE;
         let mut tv = Transcript::new("shout", &[b"t"]);
         assert!(verify_shout(&inst, d, &p, &mut tv).is_err());
         // Non-one-hot component must be rejected: duplicate hot in a cycle.
@@ -420,9 +461,28 @@ mod tests {
         let mut tv2 = Transcript::new("shout", &[b"t"]);
         // The Φ sumcheck may still pass (sum forcing fails only if the
         // weight ≠ 1 — here weight 2 in cycle j0? only if j0's row is
-        // bad). The onehot check catches collisions at random rows.
+        // bad). The mirror check catches collisions at random rows.
         let res = verify_shout(&inst, d, &proof2, &mut tv2);
         let _ = res; // may pass or fail depending on sampled row; the
                      // soundness comes from random r — just exercise it.
+                     // An ALL-ZERO component (the weight-0 defect the Δ*-based
+                     // collision check could not see — in the Twist context it needed
+                     // the separate sum-to-one argument; in Shout the α₀ sum-forcing
+                     // of Φ catches it): the whole proof must be rejected. Here the
+                     // Φ product identity fails first (the component claims are
+                     // nonzero on the extracted table while the committed column is
+                     // identically zero); in the Twist, where the value identities
+                     // are homogeneous, the same component falls to the mirror
+                     // check's PCS claims at (r, r*) and (r̄, r*).
+        let zero_comp = AddressComponent::from_bits(ad, n, &vec![false; addrs * cycles]);
+        let mut zero_comps = comps.clone();
+        zero_comps[1] = zero_comp;
+        let mut t3 = Transcript::new("shout", &[b"t"]);
+        let proof3 = prove_shout(&inst, &zero_comps, &mut t3);
+        let mut tv3 = Transcript::new("shout", &[b"t"]);
+        assert!(
+            verify_shout(&inst, d, &proof3, &mut tv3).is_err(),
+            "the all-zero component must be rejected (Φ here; the mirror claims in the Twist)"
+        );
     }
 }

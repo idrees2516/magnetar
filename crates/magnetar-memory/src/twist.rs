@@ -8,14 +8,18 @@
 //!   where `Val+Inc` is the post-write memory
 //!   `M0 + Σ_{j'≤j} wfa·Inc` (the **inclusive** LT).
 //!
-//! Plus the sum-to-one argument (the identities are homogeneous) and the
-//! Δ* collision check per component (shared with Shout). Value sum-checks
-//! run over the joint (k, o, j) space; factors are padded across variables
-//! they do not depend on (padding leaves the MLE unchanged).
+//! The **batched mirror one-hotness check** (Hotwire §4, Lemmas 4.1–4.2)
+//! covers every (port, component) of the instance at once — one degree-3
+//! sum-check — and replaces both the Δ\* collision check and the separate
+//! sum-to-one argument the homogeneous Δ\*-based identities needed (the
+//! mirror identity's nonzero claim `Σ_q α_q·π_wq(r_q)` rejects the
+//! all-zero component directly). Value sum-checks run over the joint
+//! (k, o, j) space; factors are padded across variables they do not
+//! depend on (padding leaves the MLE unchanged).
 
 use crate::claims::{PcsPoint, TwistPcsClaims};
 use crate::linear::{addr_bits, prove_port_linear, suffix_sums, TwistShared};
-use crate::{AddressComponent, OneHotProof};
+use crate::{mirror_point, AddressComponent, OneHotProof};
 #[cfg(test)]
 use magnetar_field::ZERO;
 use magnetar_field::{mul, Gf128, ONE};
@@ -125,11 +129,11 @@ pub struct TwistProof {
     pub read_component_claims: Vec<Vec<Gf128>>,
     /// The write port's component claims.
     pub write_component_claims: Vec<Gf128>,
-    /// Sum-to-one rounds per (port, component) and the terminal claims.
-    pub st1: Vec<Vec<Vec<Vec<Gf128>>>>,
-    pub st1_claims: Vec<Vec<Gf128>>,
-    /// Δ* proofs per (port, component).
-    pub onehot: Vec<Vec<OneHotProof>>,
+    /// The **batched mirror one-hotness proof** — one proof covering every
+    /// (port, component) of the instance, in port-major order (the same
+    /// order the claims are laid out in). The per-component terminal
+    /// claims and mirror points are carried inside it.
+    pub onehot: OneHotProof,
 }
 
 /// `LT_strict(j', j) = [j' < j]`, `LT_le(j', j) = [j' ≤ j]`.
@@ -377,7 +381,7 @@ pub fn prove_twist(
     let (a, ell, n, p) = (inst.a, inst.ell, inst.n, inst.p);
     let d = wit.d();
     // The per-(port, component) cycle-address traces — computed once,
-    // threaded through the claims, st1, onehot, and reconstruction paths.
+    // threaded through the claims, onehot, and reconstruction paths.
     let port_addrs: Vec<Vec<Vec<usize>>> = wit
         .ports
         .iter()
@@ -492,63 +496,19 @@ pub fn prove_twist(
         "twist-wrecon-claims",
         &[write_recon.wfa_claim, write_recon.inc_claim],
     );
-    // Sum-to-one per (port, component).
-    let _ptst1 = Pt::new("tw-st1");
-    let mut st1 = Vec::new();
-    let mut st1_claims = Vec::new();
-    let mut st1_pcs: Vec<Vec<PcsPoint>> = Vec::new();
-    for (port, comps) in wit.ports.iter().enumerate() {
-        let mut rounds_per = Vec::new();
-        let mut claims_per = Vec::new();
-        let mut pcs_per = Vec::new();
-        for (i, comp) in comps.iter().enumerate() {
-            let rho = t.challenge_field_vec(&format!("twist-st1-{port}-{i}-rho"), n);
-            // The linear sum-to-one prover (the one-hot kill): O(T) per
-            // round over the per-cycle address trace — no 2^{ad+n} table
-            // clone, no dense engine pass. Messages byte-identical to the
-            // generic engine's (cross-validated by tests).
-            let (rounds, st1_pt, claim) = crate::linear::prove_st1_linear(
-                &port_addrs[port][i],
-                ad,
-                &rho,
-                t,
-                &format!("twist-st1-{port}-{i}"),
-            );
-            rounds_per.push(rounds);
-            claims_per.push(claim);
-            pcs_per.push(PcsPoint::new(st1_pt, claim));
-            let _ = comp;
-        }
-        st1.push(rounds_per);
-        st1_claims.push(claims_per);
-        st1_pcs.push(pcs_per);
-    }
-    drop(_ptst1);
-    for (port, claims) in st1_claims.iter().enumerate() {
-        for (i, v) in claims.iter().enumerate() {
-            t.absorb_field(&format!("twist-st1-claim-{port}-{i}"), &[*v]);
-        }
-    }
-    // Δ* per (port, component).
+    // The batched mirror one-hotness check — ONE proof for every
+    // (port, component) of the instance (Hotwire §4.2), replacing both
+    // the per-component Δ* checks and the per-(port, component)
+    // sum-to-one arguments.
     let _ptoh = Pt::new("tw-onehot");
-    let mut onehot = Vec::new();
-    let mut onehot_pts = Vec::new();
-    for (port, comps) in wit.ports.iter().enumerate() {
-        let mut per = Vec::new();
-        let mut per_pts = Vec::new();
-        for (i, comp) in comps.iter().enumerate() {
-            let (oh, cyc_pt) = crate::shout::prove_onehot(
-                comp,
-                &port_addrs[port][i],
-                t,
-                &format!("twist-onehot-{port}-{i}"),
-            );
-            per.push(oh);
-            per_pts.push(cyc_pt);
-        }
-        onehot.push(per);
-        onehot_pts.push(per_pts);
-    }
+    let flat: Vec<(&AddressComponent, &Vec<usize>)> = wit
+        .ports
+        .iter()
+        .zip(port_addrs.iter())
+        .flat_map(|(comps, addrs)| comps.iter().zip(addrs.iter()))
+        .collect();
+    debug_assert_eq!(flat.len(), (p + 1) * d, "the port-major batch layout");
+    let (onehot, onehot_cyc_pt) = crate::shout::prove_onehot_batched(&flat, t, "twist-onehot");
     drop(_ptoh);
     // Assemble the PCS claims.
     let mk_comp_pt = |r_joint: &[Gf128], i: usize, ad: usize, a: usize, n: usize| {
@@ -607,25 +567,32 @@ pub fn prove_twist(
             PcsPoint::new(pt, recon.inc_claim)
         })
         .collect();
-    let onehot_claims: Vec<Vec<[PcsPoint; 2]>> = onehot
-        .iter()
-        .zip(onehot_pts.iter())
-        .map(|(per, pts)| {
-            per.iter()
-                .zip(pts.iter())
-                .map(|(oh, cyc)| {
-                    let mut pt_r = oh.r.clone();
-                    pt_r.extend_from_slice(cyc);
-                    let mut pt_rp = oh.r_prime.clone();
-                    pt_rp.extend_from_slice(cyc);
-                    [
-                        PcsPoint::new(pt_r, oh.v_at_r),
-                        PcsPoint::new(pt_rp, oh.v_at_rp),
-                    ]
-                })
-                .collect()
-        })
-        .collect();
+    // The mirror one-hotness claims: the batched proof's shared cycle
+    // point with each component's mirror pair. The layout is port-major,
+    // matching `flat` above.
+    let onehot_claims: Vec<Vec<[PcsPoint; 2]>> = {
+        let mut q = 0usize;
+        wit.ports
+            .iter()
+            .map(|comps| {
+                (0..comps.len())
+                    .map(|_| {
+                        let r_q = &onehot.r[q];
+                        let mut pt_r = r_q.clone();
+                        pt_r.extend_from_slice(&onehot_cyc_pt);
+                        let mut pt_rbar = mirror_point(r_q);
+                        pt_rbar.extend_from_slice(&onehot_cyc_pt);
+                        let pair = [
+                            PcsPoint::new(pt_r, onehot.v_at_r[q]),
+                            PcsPoint::new(pt_rbar, onehot.v_at_rbar[q]),
+                        ];
+                        q += 1;
+                        pair
+                    })
+                    .collect()
+            })
+            .collect()
+    };
     (
         TwistProof {
             read_runs,
@@ -634,8 +601,6 @@ pub fn prove_twist(
             write_recon,
             read_component_claims,
             write_component_claims,
-            st1,
-            st1_claims,
             onehot,
         },
         TwistPcsClaims {
@@ -643,7 +608,6 @@ pub fn prove_twist(
             write_addr,
             recon_wfa,
             inc,
-            st1: st1_pcs,
             onehot: onehot_claims,
         },
     )
@@ -768,59 +732,33 @@ pub fn verify_twist(
             &[proof.write_recon.wfa_claim, proof.write_recon.inc_claim],
         );
     }
-    // Sum-to-one.
-    let mut st1_pcs: Vec<Vec<PcsPoint>> = Vec::new();
-    for (port, rounds_per) in proof.st1.iter().enumerate() {
-        let mut pcs_per = Vec::new();
-        for (i, rounds) in rounds_per.iter().enumerate() {
-            let rho = t.challenge_field_vec(&format!("twist-st1-{port}-{i}-rho"), n);
-            let kj_vars = ad + n;
-            let pubf2: Vec<Box<dyn magnetar_sumcheck::public::PublicFactor + Send + Sync>> =
-                vec![Box::new(EqProdFactor::new(
-                    vec![(rho.clone(), (ad..ad + n).collect())],
-                    kj_vars,
-                ))];
-            let terms2 = vec![Term {
-                coeff: ONE,
-                dense: vec![0],
-                public: vec![0],
-            }];
-            let mut v = SumcheckVerifier::new(kj_vars, ONE, &pubf2, terms2, BindOrder::Increasing);
-            let mut chs = Vec::with_capacity(kj_vars);
-            for msg in rounds {
-                chs.push(v.round_capturing(
-                    &magnetar_sumcheck::RoundMsg(msg.clone()),
-                    t,
-                    &format!("twist-st1-{port}-{i}"),
-                )?);
-            }
-            v.finish(&[proof.st1_claims[port][i]])
-                .map_err(|_| "twist: st1 terminal failed")?;
-            pcs_per.push(PcsPoint::new(chs, proof.st1_claims[port][i]));
-        }
-        st1_pcs.push(pcs_per);
+    // The batched mirror one-hotness: one replay covering every (port,
+    // component); the returned shared cycle point places the claims. The
+    // batch layout is port-major, `d` components per port (the instance's
+    // uniform shape).
+    if proof.onehot.r.len() != (p + 1) * d {
+        return Err("twist: one-hot batch shape mismatch");
     }
-    for (port, claims) in proof.st1_claims.iter().enumerate() {
-        for (i, v) in claims.iter().enumerate() {
-            t.absorb_field(&format!("twist-st1-claim-{port}-{i}"), &[*v]);
-        }
-    }
-    // Δ*.
+    let onehot_cyc_pt = crate::shout::verify_onehot_batched(&proof.onehot, t, "twist-onehot")?;
     let mut onehot_claims = Vec::new();
-    for (port, per) in proof.onehot.iter().enumerate() {
-        let mut per_claims = Vec::new();
-        for (i, oh) in per.iter().enumerate() {
-            let cyc_pt = crate::shout::verify_onehot(oh, t, &format!("twist-onehot-{port}-{i}"))?;
-            let mut pt_r = oh.r.clone();
-            pt_r.extend_from_slice(&cyc_pt);
-            let mut pt_rp = oh.r_prime.clone();
-            pt_rp.extend_from_slice(&cyc_pt);
-            per_claims.push([
-                PcsPoint::new(pt_r, oh.v_at_r),
-                PcsPoint::new(pt_rp, oh.v_at_rp),
-            ]);
+    {
+        let mut q = 0usize;
+        for _port in 0..=p {
+            let mut per_claims = Vec::with_capacity(d);
+            for _ in 0..d {
+                let r_q = &proof.onehot.r[q];
+                let mut pt_r = r_q.clone();
+                pt_r.extend_from_slice(&onehot_cyc_pt);
+                let mut pt_rbar = mirror_point(r_q);
+                pt_rbar.extend_from_slice(&onehot_cyc_pt);
+                per_claims.push([
+                    PcsPoint::new(pt_r, proof.onehot.v_at_r[q]),
+                    PcsPoint::new(pt_rbar, proof.onehot.v_at_rbar[q]),
+                ]);
+                q += 1;
+            }
+            onehot_claims.push(per_claims);
         }
-        onehot_claims.push(per_claims);
     }
     // Assemble the claims (mirroring the prover's layout).
     let mk_comp_pt = |r_joint: &[Gf128], i: usize, ad: usize, a: usize, n: usize| {
@@ -890,7 +828,6 @@ pub fn verify_twist(
         write_addr,
         recon_wfa,
         inc,
-        st1: st1_pcs,
         onehot: onehot_claims,
     })
 }

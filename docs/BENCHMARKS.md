@@ -20,6 +20,36 @@ MAGNETAR_TIME=1 cargo run --release -p magnetar-cli --bin magnetar-bench-big -- 
 cargo run --release -p magnetar-cli --bin magnetar -- profiles     # dual-rate tails
 ```
 
+## The 0.17.0 pass — the Hotwire batched mirror one-hot check (measured on the 2-vCPU development container)
+
+The Δ\* collision check + the sum-to-one (st1) argument → ONE batched
+degree-3 mirror check per memory instance (Hotwire, ePrint 2026/3226
+§4; the full map is [`HOTWIRE.md`](HOTWIRE.md)). Baseline = the 0.16.0
+commit on this same host, five runs per cell.
+
+| T | 0.16.0 cycles/s | 0.17.0 cycles/s | speedup | proof before → after |
+|---|---|---|---|---|
+| 2^10 | 9,958 | 10,296 | +3.4% | 388.7 → 380.6 KiB |
+| 2^11 | 11,037 | 11,450 | +3.7% | 434.6 → 426.0 KiB |
+| 2^12 | 11,315 | 12,174 | +7.6% | 483.0 → 473.9 KiB |
+| 2^13 | 11,534 | 12,603 | +9.3% | 533.9 → 524.2 KiB |
+
+The phase anatomy at 2^12 (MAGNETAR_TIME=1, three runs per side): the
+one-hot layer (`tw-st1` + `tw-onehot` across both twists) 13.1 → 5.4
+ms (−59% — st1 deleted, the Δ\* pair-cube's ~12 CLMULs/position become
+the mirror pair product's 7, and the whole instance shares one fold
+pass and one suffix eq table); end-to-end prove 370–403 → 340–351 ms.
+The erc20-mixed-block workload: 10,976 → 11,081–11,184 cycles/s at
+2^12 (the workload is dominated by constraint/PCS work the one-hot
+layer does not touch). The verifier is unchanged (~14 ms); the
+streaming ladder (2^14 across 2–64 segments) proves and verifies.
+
+The release also lands two wrap soundness fixes the new transcripts
+exposed (a `verify_multi_batched` copath overwrite for
+sibling-adjacent revealed groups, and the wrap's spot-check positions
+now re-derived from the transcript instead of taken from the proof) —
+see the CHANGELOG's 0.17.0 entry.
+
 ## The 0.16.0 pass — the two BEEP-dispatch correctness fixes + the affine_fast one-pass DEEP layer (measured on the 2-vCPU development container)
 
 Two prover-correctness bugs fixed first (both in the 0.15.0 BEEP

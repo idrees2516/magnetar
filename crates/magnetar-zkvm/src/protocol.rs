@@ -1709,11 +1709,9 @@ fn collect_mosaic_claims(
     for c in &reg_claims.inc {
         out.push(MosaicClaim::new(idx("reg-inc"), c.point.clone(), c.value));
     }
-    for (port, per) in reg_claims.st1.iter().enumerate() {
-        for c in per {
-            out.push(MosaicClaim::new(reg_comp(port), c.point.clone(), c.value));
-        }
-    }
+    // The batched mirror one-hotness claims (Hotwire §4.2: the per-port,
+    // per-component pairs all share one proof — the st1 sum-to-one
+    // claims are gone with the argument itself).
     for (port, per) in reg_claims.onehot.iter().enumerate() {
         for pair in per {
             for c in pair {
@@ -1749,11 +1747,6 @@ fn collect_mosaic_claims(
     }
     for c in &ram_claims.inc {
         out.push(MosaicClaim::new(idx("ram-inc"), c.point.clone(), c.value));
-    }
-    for (port, per) in ram_claims.st1.iter().enumerate() {
-        for c in per {
-            out.push(MosaicClaim::new(ram_comp(port), c.point.clone(), c.value));
-        }
     }
     for (port, per) in ram_claims.onehot.iter().enumerate() {
         for pair in per {
@@ -2569,11 +2562,17 @@ mod tests {
             w.consistency.chunk_groups[0][0] += magnetar_field::ONE;
         }
         assert!(verify(&vk, &pub_in, &p).is_err());
-        // A tampered copath digest derives a different root.
+        // A tampered copath digest derives a different root. Tamper a
+        // TOP-LEVEL entry: with the sibling-adjacency fix, a copath entry
+        // colliding with a revealed group position is (correctly)
+        // unused — the group's value-hash wins there — so the entry to
+        // tamper must be one the reconstruction actually consumes. The
+        // canonical copath order ends at the highest level, which is
+        // never a leaf position.
         let mut p = wrapped.clone();
         if let Some(w) = p.mosaic.wrap.as_mut() {
-            if !w.consistency.deep_copath.is_empty() {
-                w.consistency.deep_copath[0] = [7u8; 32];
+            if let Some(last) = w.consistency.deep_copath.last_mut() {
+                *last = [7u8; 32];
             }
         }
         assert!(verify(&vk, &pub_in, &p).is_err());

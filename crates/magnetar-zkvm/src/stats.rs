@@ -122,16 +122,13 @@ fn count_fields_proof(proof: &Proof) -> (usize, Vec<(String, usize)>) {
                 + r.wfa_component_claims.len()
                 + 1;
         }
-        for per in &t.st1 {
-            for rounds in per {
-                n += rounds.iter().map(|m| m.len()).sum::<usize>() + 1;
-            }
-        }
-        for per in &t.onehot {
-            for oh in per {
-                n += oh.rounds.iter().map(|m| m.len()).sum::<usize>() + oh.r.len() * 2 + 3;
-            }
-        }
+        // The batched mirror one-hotness proof (Hotwire §4.2): one set of
+        // rounds shared by every (port, component) — the per-component
+        // rounds and the st1 sum-to-one rounds are both gone. The mirror
+        // points r_q ride the transcript (challenge entropy, not proof
+        // body); the terminals are two claims per component.
+        n += t.onehot.rounds.iter().map(|m| m.len()).sum::<usize>();
+        n += 2 * t.onehot.r.len(); // v_at_r + v_at_rbar per component
         n += t
             .read_component_claims
             .iter()
@@ -187,10 +184,16 @@ fn count_fields_proof(proof: &Proof) -> (usize, Vec<(String, usize)>) {
             .map(|m| m.len())
             .sum::<usize>()
         + p.bus_shout.pc_psi.component_claims.len() * 8;
+    // The bytecode Shout's batched mirror one-hotness (one proof).
     let mut oh_n = 0usize;
-    for oh in &p.bus_shout.onehot {
-        oh_n += oh.rounds.iter().map(|m| m.len()).sum::<usize>() + oh.r.len() * 2 + 3;
-    }
+    oh_n += p
+        .bus_shout
+        .onehot
+        .rounds
+        .iter()
+        .map(|m| m.len())
+        .sum::<usize>();
+    oh_n += 2 * p.bus_shout.onehot.r.len(); // the terminal pairs per component
     add("bytecode-shout", bus_n + oh_n);
     // Selector checks.
     let sel_n = |s: &magnetar_memory::SelectorShoutProof| -> usize {

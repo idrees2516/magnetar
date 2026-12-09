@@ -32,9 +32,8 @@ pub struct TwistPcsClaims {
     pub recon_wfa: Vec<Vec<PcsPoint>>,
     /// Increment claims from the reconstruction sum-checks: `[run]`.
     pub inc: Vec<PcsPoint>,
-    /// Sum-to-one terminals: `[port][component]`.
-    pub st1: Vec<Vec<PcsPoint>>,
-    /// Δ\* terminals: `[port][component]` — the claim at `r` and at `r'`.
+    /// The batched mirror one-hotness terminals: `[port][component]` —
+    /// the claims at `(r_q, r*)` and `(r̄_q, r*)`.
     pub onehot: Vec<Vec<[PcsPoint; 2]>>,
 }
 
@@ -44,7 +43,8 @@ pub struct ShoutPcsClaims {
     /// The joint Φ sum-check's fetch-component terminal claims
     /// (one per component, at the Φ point).
     pub phi: Vec<PcsPoint>,
-    /// The Δ\* terminals per component (at `r` and at `r'`).
+    /// The batched mirror one-hotness terminals per component (at
+    /// `(r_q, r*)` and `(r̄_q, r*)`).
     pub onehot: Vec<[PcsPoint; 2]>,
     /// The Ψ (address-claim) sum-check terminals per component.
     pub psi: Vec<PcsPoint>,

@@ -20,8 +20,8 @@
 //! the term structure, which the engine's round interpolation handles.
 
 use crate::claims::{PcsPoint, SelectorPcsClaims, ShoutPcsClaims};
-use crate::shout::{prove_onehot, verify_onehot};
-use crate::{AddressComponent, OneHotProof};
+use crate::shout::{prove_onehot_batched, verify_onehot_batched};
+use crate::{mirror_point, AddressComponent, OneHotProof};
 use magnetar_field::{eval_mle, mul, Gf128, ONE, ZERO};
 use magnetar_hash::Transcript;
 use magnetar_sumcheck::{
@@ -230,7 +230,7 @@ fn bus_rom_table(spec: &BusShoutSpec) -> Vec<Gf128> {
 }
 
 /// A bytecode Shout proof: the Φ sum-check, the pc Ψ-sum-check and the
-/// Δ\* one-hotness proofs.
+/// batched mirror one-hotness proof.
 #[derive(Clone, Debug)]
 pub struct BusShoutProof {
     pub phi_rounds: Vec<Vec<Gf128>>,
@@ -238,8 +238,9 @@ pub struct BusShoutProof {
     pub phi_component_claims: Vec<PcsPoint>,
     /// The pc Ψ-sum-check.
     pub pc_psi: PsiProof,
-    /// Δ\* per component.
-    pub onehot: Vec<OneHotProof>,
+    /// The batched mirror one-hotness proof (all components at once,
+    /// Hotwire §4.2).
+    pub onehot: OneHotProof,
 }
 
 /// Sample the Φ coefficients (α₀ non-zero via resampling, as in §4.4).
@@ -335,7 +336,7 @@ pub fn prove_bus_shout(
     components: &[AddressComponent],
     t: &mut Transcript,
 ) -> (BusShoutProof, ShoutPcsClaims) {
-    let d = components.len();
+    let _d = components.len();
     let (a, _ell, _n) = (spec.a, spec.ell, spec.n);
     // Absorb the input claims (they precede the Φ coefficients).
     t.absorb_field("bus-in-bus", &[spec.bus_claim]);
@@ -369,25 +370,30 @@ pub fn prove_bus_shout(
     let (_pc_psi_claim, pc_psi) =
         prove_psi_claim(components, &spec.r_cycle, &weights, "bus-pc-psi", t);
     let psi_claims = pc_psi.component_claims.clone();
-    // Δ\* per component (sparse per-cycle address traces).
+    // The batched mirror one-hotness (Hotwire §4.2): one proof for all
+    // components (sparse per-cycle address traces).
     let comp_addrs: Vec<Vec<usize>> = components
         .iter()
         .map(|comp| crate::linear::addr_bits_lenient(std::slice::from_ref(comp)))
         .collect();
-    let mut onehot = Vec::with_capacity(d);
-    let mut onehot_claims = Vec::with_capacity(d);
-    for (i, comp) in components.iter().enumerate() {
-        let (oh, cyc_pt) = prove_onehot(comp, &comp_addrs[i], t, &format!("bus-onehot-{i}"));
-        let mut pt_r = oh.r.clone();
-        pt_r.extend_from_slice(&cyc_pt);
-        let mut pt_rp = oh.r_prime.clone();
-        pt_rp.extend_from_slice(&cyc_pt);
-        onehot_claims.push([
-            PcsPoint::new(pt_r, oh.v_at_r),
-            PcsPoint::new(pt_rp, oh.v_at_rp),
-        ]);
-        onehot.push(oh);
-    }
+    let flat: Vec<(&AddressComponent, &Vec<usize>)> =
+        components.iter().zip(comp_addrs.iter()).collect();
+    let (onehot, cyc_pt) = prove_onehot_batched(&flat, t, "bus-onehot");
+    let onehot_claims: Vec<[PcsPoint; 2]> = onehot
+        .r
+        .iter()
+        .enumerate()
+        .map(|(i, r_q)| {
+            let mut pt_r = r_q.clone();
+            pt_r.extend_from_slice(&cyc_pt);
+            let mut pt_rbar = mirror_point(r_q);
+            pt_rbar.extend_from_slice(&cyc_pt);
+            [
+                PcsPoint::new(pt_r, onehot.v_at_r[i]),
+                PcsPoint::new(pt_rbar, onehot.v_at_rbar[i]),
+            ]
+        })
+        .collect();
     let proof = BusShoutProof {
         phi_rounds,
         phi_component_claims: phi_component_claims.clone(),
@@ -412,7 +418,7 @@ pub fn verify_bus_shout(
     let (a, ell, n) = (spec.a, spec.ell, spec.n);
     if proof.phi_rounds.len() != a + ell + n
         || proof.phi_component_claims.len() != d
-        || proof.onehot.len() != d
+        || proof.onehot.r.len() != d
     {
         return Err("bus-shout: shape mismatch");
     }
@@ -456,19 +462,25 @@ pub fn verify_bus_shout(
         "bus-pc-psi",
         t,
     )?;
-    // Δ\* per component, capturing the cycle points for the claims.
-    let mut onehot_claims = Vec::with_capacity(d);
-    for (i, oh) in proof.onehot.iter().enumerate() {
-        let cyc_pt = verify_onehot(oh, t, &format!("bus-onehot-{i}"))?;
-        let mut pt_r = oh.r.clone();
-        pt_r.extend_from_slice(&cyc_pt);
-        let mut pt_rp = oh.r_prime.clone();
-        pt_rp.extend_from_slice(&cyc_pt);
-        onehot_claims.push([
-            PcsPoint::new(pt_r, oh.v_at_r),
-            PcsPoint::new(pt_rp, oh.v_at_rp),
-        ]);
-    }
+    // The batched mirror one-hotness verification; the returned shared
+    // cycle point places the per-component claims.
+    let cyc_pt = verify_onehot_batched(&proof.onehot, t, "bus-onehot")?;
+    let onehot_claims: Vec<[PcsPoint; 2]> = proof
+        .onehot
+        .r
+        .iter()
+        .enumerate()
+        .map(|(i, r_q)| {
+            let mut pt_r = r_q.clone();
+            pt_r.extend_from_slice(&cyc_pt);
+            let mut pt_rbar = mirror_point(r_q);
+            pt_rbar.extend_from_slice(&cyc_pt);
+            [
+                PcsPoint::new(pt_r, proof.onehot.v_at_r[i]),
+                PcsPoint::new(pt_rbar, proof.onehot.v_at_rbar[i]),
+            ]
+        })
+        .collect();
     let phi = (0..d)
         .map(|i| {
             let pt = component_point(&r_joint, i, d, ell, n);

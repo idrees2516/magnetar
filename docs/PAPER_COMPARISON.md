@@ -3,9 +3,10 @@
 This note is the honest, reproducible accounting of where this
 implementation stands against the paper's reported performance
 (*Magnetar: High-speed post-quantum RV64 zkVM from standard hashes*,
-eprint 2026-2423, §6 Table 6), after the 0.16.0 pass (the two BEEP
-correctness fixes + the affine_fast one-pass DEEP layer — see
-[`BENCHMARKS.md`](BENCHMARKS.md)'s 0.16.0 section for the change list).
+eprint 2026-2423, §6 Table 6), after the 0.17.0 pass (the Hotwire
+batched mirror one-hot check replacing Δ\* + sum-to-one — see
+[`BENCHMARKS.md`](BENCHMARKS.md)'s 0.17.0 section and
+[`HOTWIRE.md`](HOTWIRE.md) for the change list).
 
 Everything below was measured on this repository's binaries, on this
 session's host; every row in the "this implementation" columns was
@@ -35,28 +36,28 @@ erc20-mixed-block row above is the one this repo's
 
 | Workload | T | Prove (ms) | Cycles/s | Proof (KiB) | Verify (ms) |
 |---|---|---|---|---|---|
-| alu-chain | 2^8 | 35 | 7,356 | 304.4 | 14.3 |
-| alu-chain | 2^10 | 102 | 10,073 | 388.7 | 14.6 |
-| alu-chain | 2^12 | 349 | 11,748 | 483.0 | 14.1 |
-| alu-chain | 2^13 | 698 | 11,735 | 533.9 | 17.5 |
-| erc20-mixed-block | 2^10 | 110 | 9,330 | 388.7 | 12.1 |
-| erc20-mixed-block | 2^12 | 381 | 10,746 | 483.0 | 14.1 |
+| alu-chain | 2^8 | 34 | 7,566 | 297.4 | 12.9 |
+| alu-chain | 2^10 | 92 | 11,120 | 380.6 | 10.7 |
+| alu-chain | 2^12 | 342 | 12,174 | 473.9 | 14.5 |
+| alu-chain | 2^13 | 650 | 12,603 | 524.2 | 17.8 |
+| erc20-mixed-block | 2^10 | 109 | 9,532 | 380.6 | 14.0 |
+| erc20-mixed-block | 2^12 | 366 | 11,181 | 473.9 | 14.4 |
 | erc20-mixed-block (streaming, 2 segments) | 2^13 | 1,427 | 5,739 | one shared tail | — |
 
-The before/after of the 0.16.0 pass on the same host (the baseline is
-the previous commit, measured identically):
+The before/after of the 0.17.0 pass on the same host (the baseline is
+the 0.16.0 commit, measured identically, five runs per cell):
 
-| T | 0.15.0 cycles/s | 0.16.0 cycles/s | speedup |
+| T | 0.16.0 cycles/s | 0.17.0 cycles/s | speedup |
 |---|---|---|---|
-| 2^8 | 3,949 | 7,356 | 1.86× |
-| 2^9 | 6,138 | 8,808 | 1.43× |
-| 2^10 | 7,210 | 10,073 | 1.40× |
-| 2^11 | 8,634 | 11,035 | 1.28× |
-| 2^12 | 9,562 | 11,748 | 1.23× |
-| 2^13 | 10,028 | 11,735 | 1.17× |
+| 2^10 | 9,958 | 10,296 | 1.03× |
+| 2^11 | 11,037 | 11,450 | 1.04× |
+| 2^12 | 11,315 | 12,174 | 1.08× |
+| 2^13 | 11,534 | 12,603 | 1.09× |
 
-and on the paper's own workload (erc20-mixed-block): 2^10 +23%,
-2^11 +19%, 2^12 +18%. The **streaming ladder could not complete at
+and on the paper's own workload (erc20-mixed-block): 2^10 +3%, 2^11
++2%, 2^12 +1–2% (the one-hot layer is a smaller share there; the
+phase attribution — the one-hot machinery itself −59% at 2^12 — is in
+[`BENCHMARKS.md`](BENCHMARKS.md)). The **streaming ladder could not complete at
 all** on 0.15.0 (the split-ring DEEP shadow corruption — every
 multi-segment proof at T ≥ 2^7 failed verification); it now proves
 and verifies end-to-end.
@@ -68,8 +69,8 @@ smallest, 2^16; ours extrapolates from the flat 2^10–2^13 ladder):
 
 ```
 paper at 2^16:      1,700,000 cycles/s   (12 cores)
-this host at 2^12:     11,748 cycles/s   (2 cores)
-raw gap:                 ~145×
+this host at 2^12:     12,174 cycles/s   (2 cores)
+raw gap:                 ~140×
 ```
 
 Three multiplicative hardware factors, all measured or documented:
@@ -86,14 +87,14 @@ Three multiplicative hardware factors, all measured or documented:
    these scales → a further **~1.5–2×** (conservatively).
 
 That accounts for **~45–60×** of the raw gap on hardware alone. The
-remainder — **~2.5–3×** — is implementation and operating-point:
+remainder — **~2.4–2.8×** — is implementation and operating-point:
 
 * **Trace-length regime**: the paper's throughput is measured at
   2^16–2^22, where every fixed cost (keygen-shape, the per-instance
   discharge constants, the commitment tree passes) amortizes over
   64–1024× more cycles than our 2^12–2^13 rows; the paper's own
   ladder rises 4× from 2^16 to 2^22, and ours is still rising
-  (7,356 → 11,748 over 2^8–2^13).
+  (7,566 → 12,603 over 2^8–2^13).
 * **The documented remaining levers** (measured on this host at 2^12):
   the twists' port k-rounds select-folds (~18 ms), the lockstep
   rounds' residual (~43 ms), the one-hot tables' dense-Gf128 format
@@ -101,7 +102,7 @@ remainder — **~2.5–3×** — is implementation and operating-point:
   (~8 ms) — together ~35% of the current profile.
 
 **Bottom line.** Per core and per CLMUL-rate, this implementation is
-within a **~2.5–3×** small constant of the paper's optimized
+within a **~2.4–2.8×** small constant of the paper's optimized
 operating point at its own trace lengths — the same conclusion the
 repository's benchmarks reached before this pass, now at 1.17–1.86×
 higher absolute cycles/s (and with the multi-segment streaming path
@@ -110,8 +111,8 @@ above; none of it requires protocol changes.
 
 ## Proof size and verifier — directly comparable
 
-* **Proof size** matches the paper's shape and constants: ours 388.7
-  KiB at 2^10 growing to 533.9 KiB at 2^13 (+~49 KiB per trace
+* **Proof size** matches the paper's shape and constants: ours 380.6
+  KiB at 2^10 growing to 524.2 KiB at 2^13 (+~48 KiB per trace
   doubling) vs the paper's 377 → 596 KiB over a 64× trace-length
   increase — the same dominating term (the evaluation argument and
   its correlated Merkle paths), with our dual-rate profiles and wrap

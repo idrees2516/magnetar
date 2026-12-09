@@ -17,7 +17,7 @@ The reference is the Magnetar paper (eprint 2026-2423). Sections marked
 | Sparse sum-check prover (factors in their own variable spaces) | §4 | `magnetar-sumcheck::sparse` | dense-engine cross-check |
 | BinarySpartan / Construction 1 (outer+inner sum-checks) | §4.1 | `magnetar-spartan` | roundtrip + tampers |
 | SIMD R1CS + Virtual Spartan (Construction 2, shared-instance lockstep outers, single inner) | §4.2, §5.3 | `magnetar-spartan` | roundtrip + 4 tampers |
-| BinaryTwist (registers d=1 p=2; RAM d=1 p=1; LT recurrences, Frobenius refinement, address virtualization, Δ* one-hotness) | §4.4 | `magnetar-memory::twist` | folds, tables, materialization, tampers |
+| BinaryTwist (registers d=1 p=2; RAM d=1 p=1; LT recurrences, address virtualization, the batched mirror one-hotness — Hotwire 2026/3226 §4, replacing Δ\* + st1) | §4.4 | `magnetar-memory::twist` | folds, tables, materialization, tampers, the Lemma 4.1 characterization |
 | BinaryShout (bytecode bus Φ + α₀ sum-forcing; Ψ index/address claims; selector checks) | §4.4 | `magnetar-memory::shout`, `::discharge` | roundtrip + tampers |
 | BinaryRouter R_sh / R_st (routing tensors, offset-eq links, X split) | §5.4 | `magnetar-router` | tensor shape, roundtrips, tampers |
 | **Join-enumeration router prover** (linear-in-T, the paper's §5.4 prover-work claim) | §5.4 | `magnetar-router::join` | byte-identical cross-check vs the sparse prover; ~600× faster at T=2^12 |
@@ -144,10 +144,10 @@ The deep-research-II queue names five papers whose full text is needed
 for the remaining design imports: **ePrint 2025/105 rev 8** (the
 Twist-and-Shout 2025 revision — the note states "additional details
 and corrections regarding one-hot checking in small-characteristic
-fields"; our char-2 Δ* already uses the fresh trinomial and the
-Frobenius refinement `c_h = 1+r_h+r_h²`, `r'_h = r_h³/c_h`, both
-tamper-pinned, but the revision's precise corrections could not be
-read), **2026/587** (the extended sum-check paper — the
+fields"; superseded for this stack by Hotwire 2026/3226 §4, whose
+mirror identity now IS our one-hot check — it removes the Frobenius
+refinement `c_h = 1+r_h+r_h²`, `r'_h = r_h³/c_h` and the resampling
+loop entirely), **2026/587** (the extended sum-check paper — the
 many-multilinear-products technique landed from the abstract's
 statement plus first-principles derivation, byte-identity-gated),
 **2026/2790** (VCR/Canopy — the proximity-claim opening reduction;

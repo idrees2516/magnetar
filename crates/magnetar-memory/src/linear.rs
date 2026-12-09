@@ -47,7 +47,7 @@
 
 use crate::twist::PortRun;
 use crate::{AddressComponent, TwistInstance};
-use magnetar_field::{bind_var, mul, par_bind_var, square, Gf128, ONE, ZERO};
+use magnetar_field::{bind_var, mul, par_bind_var, Gf128, ONE, ZERO};
 use magnetar_hash::Transcript;
 
 /// `eq(c, b) = 1 + c + b` for a Boolean `b` (branch-free, char 2).
@@ -985,60 +985,79 @@ pub fn prove_selector_linear(
 use crate::cross_step::CrossStepSpec;
 
 // ---------------------------------------------------------------------------
-// The linear Δ* one-hotness sum-check (shout::prove_onehot's core).
+// The linear batched mirror one-hotness sum-check (shout::prove_onehot's
+// core) — Hotwire (ePrint 2026/3226) §4, Lemmas 4.1–4.2.
 // ---------------------------------------------------------------------------
 
-use crate::OneHotProof;
+use crate::{mirror_pi, OneHotProof};
 
-/// The linear Δ* one-hotness sum-check (the 587 many-multilinear-products
-/// discipline, char-2 form): prove
-/// `Σ_j eq(ρ, j)·[Â(r, j)³ + C·Â(r', j)] = 0` over the cycle cube,
-/// binding the cycle variables in increasing order.
+/// The linear batched mirror one-hotness sum-check: prove, for `Q`
+/// components sharing the cycle cube,
+/// `Σ_j eq(ρ, j)·Σ_q α_q·R_q(j)·R̄_q(j) = Σ_q α_q·π_{w_q}(r_q)`
+/// over the cycle cube, binding the cycle variables in increasing order
+/// — where `R_q(j) = Â_q(r_q, j)` and `R̄_q(j) = Â_q(r̄_q, j)` are the
+/// sparse per-cycle address rows at the component's mirror points.
 ///
-/// The summand is a product of four multilinear factors (eq × R × R × R)
-/// plus the eq × R' term. Instead of the dense engine's per-position outer
-/// product (`generic_n`, ~20 CLMULs/position), the rounds run on
-/// **weight-hoisted pair arithmetic**:
+/// The summand per component is a product of three multilinear factors
+/// (eq × R × R̄). Instead of the dense engine's per-position outer
+/// product, the rounds run on **weight-hoisted pair arithmetic**:
 ///
 /// * the eq factor splits per round as `(1+ρ_b) + X` over the round
 ///   variable and `w_i = eq(ρ_{b+1..}, i)` over the still-Boolean
-///   positions — the `(1+ρ_b)`/`1` parts apply at message assembly, so
-///   only the **suffix eq table** multiplies the per-position products
-///   (4 weighted products for the cube, 2 for the C·R' term);
-/// * the cube's pair products use the char-2 fresh trinomial
-///   `(a0 + X·(a0+a1))³ = a0³ + X·a0²s + X²·a0s² + X³·s³` — the four
-///   coefficients come from the P-products `[a0³, a0²·a1, a0·a1², a1³]`
-///   (6 CLMULs: two squarings and four products), with `s² = a0² + a1²`
-///   free (Frobenius);
+///   positions — only the suffix eq table multiplies the per-position
+///   products (3 weighted products per component);
+/// * the per-component pair product `(a0 + X·s)(b0 + X·t)` needs only its
+///   three X-coefficients: `a0·b0`, `a0·b1 + a1·b0`, and `s·t` — **4
+///   CLMULs + 3 weighted CLMULs per (position, component)**, against the
+///   Δ* pair-cube's ~12 (two squarings, four products, four weighted
+///   products, and the `C·R'` term's two more);
 /// * the bound coordinates fold into the running constant
 ///   `eqv = Π_{i<b} eq(ρ_i, c_i)`; the still-Boolean eq table is rebuilt
 ///   per round (`O(2^{n-b})`, one tensor build — never a per-round eq
-///   materialization of the full cube).
+///   materialization of the full cube), and it is **shared across all Q
+///   components**, which is the batching dividend: one fold pass, one
+///   suffix table, one transcript round per round instead of Q.
 ///
-/// ~12 CLMULs per position against the dense engine's ~21, messages
-/// byte-identical (cross-validated by `onehot_linear_matches_dense`); the
-/// verifier is unchanged.
+/// Round messages are byte-identical to the dense engine's (cross-validated
+/// by `onehot_linear_matches_dense`); the verifier is unchanged.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_onehot_linear(
-    row_r: &[Gf128],
-    row_rp: &[Gf128],
+pub fn prove_onehot_batched_linear(
+    rows: &[&[Gf128]],
+    rows_bar: &[&[Gf128]],
     rho: &[Gf128],
-    r: &[Gf128],
-    r_prime: &[Gf128],
-    c_product: Gf128,
+    r_points: &[Vec<Gf128>],
+    alphas: &[Gf128],
     label: &str,
     t: &mut Transcript,
 ) -> (OneHotProof, Vec<Gf128>) {
+    let q = rows.len();
     let n = rho.len();
-    debug_assert_eq!(row_r.len(), 1usize << n);
-    debug_assert_eq!(row_rp.len(), 1usize << n);
-    let mut r_tab = row_r.to_vec();
-    let mut rp_tab = row_rp.to_vec();
+    debug_assert_eq!(rows_bar.len(), q);
+    debug_assert_eq!(r_points.len(), q);
+    debug_assert_eq!(alphas.len(), q);
+    debug_assert!(q >= 1);
+    for qq in 0..q {
+        debug_assert_eq!(rows[qq].len(), 1usize << n);
+        debug_assert_eq!(rows_bar[qq].len(), 1usize << n);
+    }
+    // The nonzero claim: Σ_q α_q·π_wq(r_q) — an all-zero component drives
+    // its R_q·R̄_q to 0 and so must fail against this constant.
+    let mut claim = ZERO;
+    for (qq, &a) in alphas.iter().enumerate() {
+        claim += mul(a, mirror_pi(&r_points[qq]));
+    }
+    // Working copies of the row tables (bound round by round).
+    let mut tabs: Vec<Vec<Gf128>> = Vec::with_capacity(2 * q);
+    let mut tabs_bar: Vec<Vec<Gf128>> = Vec::with_capacity(q);
+    for qq in 0..q {
+        tabs.push(rows[qq].to_vec());
+        tabs_bar.push(rows_bar[qq].to_vec());
+    }
     let mut rounds: Vec<Vec<Gf128>> = Vec::with_capacity(n);
     let mut challenges: Vec<Gf128> = Vec::with_capacity(n);
     let mut eqv = ONE;
-    let absorb = |t: &mut Transcript, coeffs: &[Gf128; 5]| -> Gf128 {
-        let mut buf = Vec::with_capacity(5 * 16);
+    let absorb = |t: &mut Transcript, coeffs: &[Gf128; 4]| -> Gf128 {
+        let mut buf = Vec::with_capacity(4 * 16);
         for c in coeffs {
             buf.extend_from_slice(&magnetar_hash::fe_to_bytes(*c));
         }
@@ -1047,58 +1066,59 @@ pub fn prove_onehot_linear(
     };
     for b in 0..n {
         let half = 1usize << (n - 1 - b);
-        // The suffix eq table over the still-Boolean bits b+1..n-1.
+        // The suffix eq table over the still-Boolean bits b+1..n-1 —
+        // shared by every component (the batching dividend).
         let w = magnetar_field::EqBits::build(&rho[b + 1..]).values;
         debug_assert_eq!(w.len(), half);
         let a_const = ONE + rho[b];
-        let mut sp = [ZERO; 4]; // Σ w·[a0³, a0²a1, a0a1², a1³]
-        let mut t0 = ZERO; // Σ w·r0
-        let mut t1 = ZERO; // Σ w·(r0+r1)
+        // Per component: S_k(q) = Σ_i w_i · pair-product coefficient k.
+        let mut s0 = vec![ZERO; q];
+        let mut s1 = vec![ZERO; q];
+        let mut s2 = vec![ZERO; q];
         for i in 0..half {
-            // Increasing order: the round binds the table's variable 0 —
-            // the pair is (t[2i], t[2i+1]), the position i = bits b+1..n-1.
-            let a0 = r_tab[i << 1];
-            let a1 = r_tab[(i << 1) | 1];
-            let r0 = rp_tab[i << 1];
-            let r1 = rp_tab[(i << 1) | 1];
             let wi = w[i];
-            // The char-2 pair-cube: 6 CLMULs for the four P-products.
-            let q0 = square(a0);
-            let q1 = square(a1);
-            let p0 = mul(a0, q0);
-            let p1 = mul(q0, a1);
-            let p2 = mul(a0, q1);
-            let p3 = mul(a1, q1);
-            sp[0] += mul(wi, p0);
-            sp[1] += mul(wi, p1);
-            sp[2] += mul(wi, p2);
-            sp[3] += mul(wi, p3);
-            t0 += mul(wi, r0);
-            t1 += mul(wi, r0 + r1);
+            for qq in 0..q {
+                // Increasing order: the round binds the table's variable
+                // 0 — the pair is (t[2i], t[2i+1]), position i = bits
+                // b+1..n-1.
+                let a0 = tabs[qq][i << 1];
+                let a1 = tabs[qq][(i << 1) | 1];
+                let b0 = tabs_bar[qq][i << 1];
+                let b1 = tabs_bar[qq][(i << 1) | 1];
+                // The pair product's three X-coefficients: 4 CLMULs.
+                let p = mul(a0, b0); // a0·b0
+                let c1 = mul(a0, b1);
+                let c2 = mul(a1, b0);
+                let u = c1 + c2; // a0·b1 + a1·b0
+                let st = mul(a0 + a1, b0 + b1); // s·t
+                                                // 3 weighted CLMULs.
+                s0[qq] += mul(wi, p);
+                s1[qq] += mul(wi, u);
+                s2[qq] += mul(wi, st);
+            }
         }
-        // The cube's round-polynomial coefficients (the X-degree-3 part of
-        // (a0 + X·s)³), as sums: cube_0 = P0; cube_1 = P0+P1; cube_2 =
-        // P0+P2; cube_3 = P0+P1+P2+P3.
-        let s0 = sp[0];
-        let s1 = sp[0] + sp[1];
-        let s2 = sp[0] + sp[2];
-        let s3 = sp[0] + sp[1] + sp[2] + sp[3];
-        // m(X) = eqv·((1+ρ_b) + X)·[(cube part) + C·(R'0 + X·(R'0+R'1))]:
-        // c_k = eqv·[a_const·S_k + S_{k-1} + C·(the R' pair's k-th)].
+        // T_k = Σ_q α_q·S_k(q), then m(X) = eqv·((1+ρ_b) + X)·(T0 + X·T1 + X²·T2).
+        let mut t0 = ZERO;
+        let mut t1 = ZERO;
+        let mut t2 = ZERO;
+        for qq in 0..q {
+            let a = alphas[qq];
+            t0 += mul(a, s0[qq]);
+            t1 += mul(a, s1[qq]);
+            t2 += mul(a, s2[qq]);
+        }
         let c = eqv;
-        let cp = c_product;
         let coeffs = [
-            mul(c, mul(a_const, s0) + mul(cp, mul(a_const, t0))),
-            mul(c, mul(a_const, s1) + s0 + mul(cp, mul(a_const, t1) + t0)),
-            mul(c, mul(a_const, s2) + s1 + mul(cp, t1)),
-            mul(c, mul(a_const, s3) + s2),
-            mul(c, s3),
+            mul(c, mul(a_const, t0)),
+            mul(c, mul(a_const, t1) + t0),
+            mul(c, mul(a_const, t2) + t1),
+            mul(c, t2),
         ];
         if rounds.is_empty() {
-            // m(0) + m(1) = the claim (ZERO): c_0 cancels in char two.
+            // m(0)+m(1)+m(2)+m(3) = the claim: ρ_0·(T0+T1+T2) in char 2.
             debug_assert_eq!(
-                coeffs[1] + coeffs[2] + coeffs[3] + coeffs[4],
-                ZERO,
+                coeffs[0] + coeffs[1] + coeffs[2] + coeffs[3],
+                claim,
                 "onehot round 0 must sum to the claim"
             );
         }
@@ -1106,17 +1126,17 @@ pub fn prove_onehot_linear(
         rounds.push(coeffs.to_vec());
         challenges.push(ch);
         eqv = mul(eqv, ONE + rho[b] + ch);
-        bind_var(&mut r_tab, 0, ch);
-        bind_var(&mut rp_tab, 0, ch);
+        for qq in 0..q {
+            bind_var(&mut tabs[qq], 0, ch);
+            bind_var(&mut tabs_bar[qq], 0, ch);
+        }
     }
     (
         OneHotProof {
+            r: r_points.to_vec(),
             rounds,
-            v_at_r: r_tab[0],
-            v_at_rp: rp_tab[0],
-            r: r.to_vec(),
-            r_prime: r_prime.to_vec(),
-            c_product,
+            v_at_r: tabs.iter().map(|t| t[0]).collect(),
+            v_at_rbar: tabs_bar.iter().map(|t| t[0]).collect(),
         },
         challenges,
     )
@@ -1347,228 +1367,94 @@ pub fn prove_cross_step_s1_linear(
     (rounds, challenges, [aw[0], sw[0], ltw[0], lhw[0]])
 }
 
-// ---------------------------------------------------------------------------
-// The linear sum-to-one prover (the twist st1 sum-check, one-hot-kill form).
-// ---------------------------------------------------------------------------
-
-/// The **linear sum-to-one prover**: proves
-/// `Σ_{k,j} eq(ρ, j)·comp(k, j) = 1` over the joint `(k | j)` cube
-/// (address bits low, cycle bits high, bound in increasing order) for a
-/// component that is **one-hot per cycle** (`comp(k, j) = [k == addr(j)]`).
-///
-/// The k-rounds use the one-hot kill: summing over the address cube picks
-/// the addressed cell per cycle, so each round is an O(T) scan — the
-/// unbound address bits collapse to `Σ_b eq(X_b, q_b) = 1` — and the
-/// j-rounds run over T-length vectors. Never a `2^{ad+n}` materialization.
-///
-/// The round messages are byte-identical to the generic dense engine's
-/// (cross-validated by `linear_st1_matches_engine`).
-///
-/// Returns `(rounds, point, component_claim)` where the claim is the
-/// component's MLE at the full point `(r_k, r_j)`.
-pub fn prove_st1_linear(
-    addr: &[usize],
-    ad: usize,
-    rho: &[Gf128],
-    t: &mut Transcript,
-    label: &str,
-) -> (Vec<Vec<Gf128>>, Vec<Gf128>, Gf128) {
-    let n = rho.len();
-    let cycles = addr.len();
-    debug_assert_eq!(cycles, 1usize << n);
-    let mut rounds: Vec<Vec<Gf128>> = Vec::with_capacity(ad + n);
-    let mut challenges: Vec<Gf128> = Vec::with_capacity(ad + n);
-    let mut eqt = magnetar_field::EqBits::build(rho).values; // eq(ρ, ·)
-    let mut w = vec![ONE; cycles]; // Π_{bound k-bits} eq(r_b, q_b(j))
-    let absorb = |t: &mut Transcript, coeffs: &[Gf128]| -> Gf128 {
-        let mut buf = Vec::with_capacity(coeffs.len() * 16);
-        for c in coeffs {
-            buf.extend_from_slice(&magnetar_hash::fe_to_bytes(*c));
-        }
-        t.absorb_bytes(label, &buf);
-        t.challenge_field(label)
-    };
-    // ---- k-rounds: the one-hot kill. ----
-    // The summand is eq(ρ,j)·comp(k,j): at a k-round the public factor is
-    // constant (its pair coefficient is zero), so the engine's message is
-    // [S0, S0+S1, 0] with S_b = Σ_{q_bit=b} eq·w — degree-2 vector shape,
-    // byte-identical to the generic engine's.
-    for bit in 0..ad {
-        let mut s0 = ZERO;
-        let mut s1 = ZERO;
-        for u in 0..cycles {
-            let v = mul(eqt[u], w[u]);
-            if (addr[u] >> bit) & 1 == 0 {
-                s0 += v;
-            } else {
-                s1 += v;
-            }
-        }
-        let coeffs = [s0, s0 + s1, ZERO];
-        if rounds.is_empty() {
-            debug_assert_eq!(
-                coeffs[1] + coeffs[2],
-                ONE,
-                "st1 round 0 must sum to the claim"
-            );
-        }
-        let c = absorb(t, &coeffs);
-        rounds.push(coeffs.to_vec());
-        challenges.push(c);
-        // Fold the per-cycle address product at the round challenge.
-        for u in 0..cycles {
-            w[u] = mul(w[u], eqb(c, (addr[u] >> bit) & 1 == 1));
-        }
-    }
-    // ---- j-rounds: two T-vectors (eq(ρ,·) and the comp row at r_k). ----
-    // Pair coefficient convention (a, a+t1): c0 = e0·w0, c1 = e0·ws +
-    // es·w0, c2 = es·ws with es = e0+e1, ws = w0+w1.
-    for _ in 0..n {
-        let half = eqt.len() / 2;
-        let mut coeffs = [ZERO; 3];
-        for i in 0..half {
-            let e0 = eqt[i << 1];
-            let es = e0 + eqt[(i << 1) | 1];
-            let w0 = w[i << 1];
-            let ws = w0 + w[(i << 1) | 1];
-            coeffs[0] += mul(e0, w0);
-            coeffs[1] += mul(e0, ws) + mul(es, w0);
-            coeffs[2] += mul(es, ws);
-        }
-        let c = absorb(t, &coeffs);
-        rounds.push(coeffs.to_vec());
-        challenges.push(c);
-        bind_var(&mut eqt, 0, c);
-        bind_var(&mut w, 0, c);
-    }
-    (rounds, challenges, w[0])
-}
-
-#[cfg(test)]
-mod st1_tests {
-    use super::*;
-    use magnetar_sumcheck::{BindOrder, SumcheckProver, SumcheckSpec, Term};
-
-    /// The linear st1 prover emits **byte-identical** round messages and
-    /// challenges to the generic dense engine's for the same statement,
-    /// with the same terminal component claim — the cross-validation that
-    /// gates its use in the protocol.
-    #[test]
-    fn linear_st1_matches_engine() {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        for &(ad, n) in &[(3usize, 4usize), (6, 5), (8, 4)] {
-            let cycles = 1usize << n;
-            // A random one-hot component (exactly one set bit per cycle).
-            let mut b = vec![false; (1usize << ad) * cycles];
-            for j in 0..cycles {
-                b[rng.random_range(0..(1usize << ad)) + j * (1usize << ad)] = true;
-            }
-            let comp = crate::AddressComponent::from_bits(ad, n, &b);
-            let addr = addr_bits(std::slice::from_ref(&comp));
-            // Two identically-seeded transcripts: rho sampled the same way.
-            let rho = {
-                let mut t = magnetar_hash::Transcript::new("st1", &[b"test"]);
-                t.challenge_field_vec("rho", n)
-            };
-            // ---- the generic dense engine (the old path). ----
-            let (e_rounds, e_pt, e_claim) = {
-                let eq_rho = magnetar_field::EqBits::build(&rho).values;
-                let kj_vars = ad + n;
-                let mut pubf = vec![ZERO; 1usize << kj_vars];
-                for idx in 0..pubf.len() {
-                    let j = idx >> ad;
-                    pubf[idx] = eq_rho[j];
-                }
-                let spec = SumcheckSpec {
-                    num_vars: kj_vars,
-                    dense: vec![comp.table.clone()],
-                    public: vec![Box::new(magnetar_sumcheck::TableFactor::new(pubf))],
-                    terms: vec![Term {
-                        coeff: ONE,
-                        dense: vec![0],
-                        public: vec![0],
-                    }],
-                    claim: ONE,
-                };
-                let mut pr = SumcheckProver::new(&spec, BindOrder::Increasing);
-                let mut rounds = Vec::new();
-                let mut t = magnetar_hash::Transcript::new("st1", &[b"test"]);
-                t.challenge_field_vec("rho", n); // consume rho identically
-                for _ in 0..kj_vars {
-                    let msg = pr.message();
-                    rounds.push(msg.0.clone());
-                    pr.absorb_and_fold(&mut t, "st1");
-                }
-                let pt = pr.challenges();
-                let (claims, _) = pr.finish();
-                (rounds, pt, claims[0])
-            };
-            // ---- the linear prover. ----
-            let mut t = magnetar_hash::Transcript::new("st1", &[b"test"]);
-            t.challenge_field_vec("rho", n);
-            let (rounds, pt, claim) = prove_st1_linear(&addr, ad, &rho, &mut t, "st1");
-            assert_eq!(rounds.len(), e_rounds.len(), "round count (ad={ad}, n={n})");
-            for (r, e) in rounds.iter().zip(e_rounds.iter()) {
-                assert_eq!(r, e, "round message (ad={ad}, n={n})");
-            }
-            assert_eq!(pt, e_pt, "challenge point (ad={ad}, n={n})");
-            assert_eq!(claim, e_claim, "component claim (ad={ad}, n={n})");
-        }
-    }
-}
+// The sum-to-one (st1) argument is GONE: the mirror one-hot check
+// (Hotwire Lemma 4.1) rejects the all-zero component directly — the
+// nonzero claim Σ_q α_q·π_wq(r_q) makes the identity inhomogeneous.
 
 #[cfg(test)]
 mod onehot_tests {
     use super::*;
 
-    /// The linear Δ* prover emits **byte-identical** round messages,
-    /// challenges, and terminal claims to the generic dense engine's for
-    /// the same statement — the cross-validation that gates its use in
-    /// the protocol (the verifier is unchanged).
+    fn rg(rng: &mut impl rand::Rng) -> Gf128 {
+        Gf128(rand::RngExt::random::<u128>(rng))
+    }
+
+    /// A random one-hot component (exactly one set bit per cycle).
+    fn random_one_hot(ad: usize, n: usize, rng: &mut impl rand::Rng) -> crate::AddressComponent {
+        use rand::RngExt;
+        let cycles = 1usize << n;
+        let mut b = vec![false; (1usize << ad) * cycles];
+        for j in 0..cycles {
+            b[rng.random_range(0..(1usize << ad)) + j * (1usize << ad)] = true;
+        }
+        crate::AddressComponent::from_bits(ad, n, &b)
+    }
+
+    /// The linear batched mirror prover emits **byte-identical** round
+    /// messages, challenges, and terminal claims to the generic dense
+    /// engine's for the same statement, for every batch size `Q` — the
+    /// cross-validation that gates its use in the protocol (the verifier
+    /// is unchanged).
     #[test]
     fn onehot_linear_matches_dense() {
+        use magnetar_sumcheck::public::EqFactor;
         use rand::RngExt;
         let mut rng = rand::rng();
-        for &(ad, n) in &[(3usize, 5usize), (5, 6), (8, 4), (4, 1)] {
-            let cycles = 1usize << n;
-            // A random one-hot component (exactly one set bit per cycle).
-            let mut b = vec![false; (1usize << ad) * cycles];
-            for j in 0..cycles {
-                b[rng.random_range(0..(1usize << ad)) + j * (1usize << ad)] = true;
-            }
-            let comp = crate::AddressComponent::from_bits(ad, n, &b);
-            let addr = addr_bits(std::slice::from_ref(&comp));
-            // Identically-seeded transcripts: the refined points and rho
-            // sampled the same way on both sides.
-            let (r, r_prime, c_product, rho) = {
+        for &(ad, n, q) in &[(3usize, 5usize, 1usize), (5, 6, 2), (8, 4, 3), (4, 1, 2)] {
+            let comps: Vec<crate::AddressComponent> =
+                (0..q).map(|_| random_one_hot(ad, n, &mut rng)).collect();
+            let addrs: Vec<Vec<usize>> = comps
+                .iter()
+                .map(|c| addr_bits(std::slice::from_ref(c)))
+                .collect();
+            // The shared transcript schedule: per-component mirror points,
+            // then batching coefficients, then ρ.
+            let (r_points, alphas, rho) = {
                 let mut t = magnetar_hash::Transcript::new("oh", &[b"test"]);
-                let (r, rp, c) = crate::sample_refined_points(&mut t, ad);
+                let (rp, al) = crate::sample_mirror_points(&mut t, &vec![ad; q], "oh");
                 let rho = t.challenge_field_vec("oh-rho", n);
-                (r, rp, c, rho)
+                (rp, al, rho)
             };
-            let row_r = comp.row_at_sparse(&r, &addr);
-            let row_rp = comp.row_at_sparse(&r_prime, &addr);
-            // ---- the generic dense engine (the old path). ----
-            let (e_rounds, e_pt, e_vr, e_vrp) = {
-                use magnetar_sumcheck::public::EqFactor;
+            // The row tables at each component's own mirror point.
+            let rows: Vec<Vec<Gf128>> = comps
+                .iter()
+                .zip(addrs.iter())
+                .zip(r_points.iter())
+                .map(|((c, a), r)| c.row_at_sparse(r, a))
+                .collect();
+            let rows_bar: Vec<Vec<Gf128>> = comps
+                .iter()
+                .zip(addrs.iter())
+                .zip(r_points.iter())
+                .map(|((c, a), r)| c.row_at_sparse(&crate::mirror_point(r), a))
+                .collect();
+            // The claim: Σ_q α_q·π_w(r_q).
+            let claim: Gf128 = alphas
+                .iter()
+                .zip(r_points.iter())
+                .map(|(&a, r)| mul(a, crate::mirror_pi(r)))
+                .fold(ZERO, |x, y| x + y);
+            // ---- the generic dense engine (the reference path). ----
+            let (e_rounds, e_pt, e_claims) = {
                 let spec = magnetar_sumcheck::SumcheckSpec {
                     num_vars: n,
-                    dense: vec![row_r.clone(), row_rp.clone()],
+                    dense: {
+                        let mut d = Vec::new();
+                        for qq in 0..q {
+                            d.push(rows[qq].clone());
+                            d.push(rows_bar[qq].clone());
+                        }
+                        d
+                    },
                     public: vec![Box::new(EqFactor::new(rho.clone()))],
-                    terms: vec![
-                        magnetar_sumcheck::Term {
-                            coeff: ONE,
-                            dense: vec![0, 0, 0],
+                    terms: (0..q)
+                        .map(|qq| magnetar_sumcheck::Term {
+                            coeff: alphas[qq],
+                            dense: vec![2 * qq, 2 * qq + 1],
                             public: vec![0],
-                        },
-                        magnetar_sumcheck::Term {
-                            coeff: c_product,
-                            dense: vec![1],
-                            public: vec![0],
-                        },
-                    ],
-                    claim: ZERO,
+                        })
+                        .collect(),
+                    claim,
                 };
                 let mut pr = magnetar_sumcheck::engine::SumcheckProver::new(
                     &spec,
@@ -1576,7 +1462,7 @@ mod onehot_tests {
                 );
                 let mut rounds = Vec::new();
                 let mut t = magnetar_hash::Transcript::new("oh", &[b"test"]);
-                crate::sample_refined_points(&mut t, ad); // consume identically
+                crate::sample_mirror_points(&mut t, &vec![ad; q], "oh"); // consume identically
                 t.challenge_field_vec("oh-rho", n);
                 for _ in 0..n {
                     let msg = pr.message();
@@ -1585,24 +1471,207 @@ mod onehot_tests {
                 }
                 let pt = pr.challenges();
                 let (claims, _) = pr.finish();
-                (rounds, pt, claims[0], claims[1])
+                (rounds, pt, claims)
             };
-            // ---- the linear prover (same transcript schedule: the
-            // refined points and rho consumed first, then the rounds). ----
+            // ---- the linear prover (same transcript schedule). ----
             let mut t = magnetar_hash::Transcript::new("oh", &[b"test"]);
-            crate::sample_refined_points(&mut t, ad);
+            crate::sample_mirror_points(&mut t, &vec![ad; q], "oh");
             t.challenge_field_vec("oh-rho", n);
-            let (proof, pt) = prove_onehot_linear(
-                &row_r, &row_rp, &rho, &r, &r_prime, c_product, "oh", &mut t,
+            let rows_ref: Vec<&[Gf128]> = rows.iter().map(|v| v.as_slice()).collect();
+            let bars_ref: Vec<&[Gf128]> = rows_bar.iter().map(|v| v.as_slice()).collect();
+            let (proof, pt) = prove_onehot_batched_linear(
+                &rows_ref, &bars_ref, &rho, &r_points, &alphas, "oh", &mut t,
             );
-            assert_eq!(proof.rounds.len(), e_rounds.len(), "round count (ad={ad}, n={n})");
+            assert_eq!(
+                proof.rounds.len(),
+                e_rounds.len(),
+                "round count (ad={ad}, n={n}, q={q})"
+            );
             for (m, e) in proof.rounds.iter().zip(e_rounds.iter()) {
-                assert_eq!(m, e, "round message (ad={ad}, n={n})");
-                assert_eq!(m.len(), 5, "degree-4 shape: 5 coefficients");
+                assert_eq!(m, e, "round message (ad={ad}, n={n}, q={q})");
+                assert_eq!(m.len(), 4, "degree-3 shape: 4 coefficients");
             }
-            assert_eq!(pt, e_pt, "challenge point (ad={ad}, n={n})");
-            assert_eq!(proof.v_at_r, e_vr, "v_at_r (ad={ad}, n={n})");
-            assert_eq!(proof.v_at_rp, e_vrp, "v_at_rp (ad={ad}, n={n})");
+            assert_eq!(pt, e_pt, "challenge point (ad={ad}, n={n}, q={q})");
+            for qq in 0..q {
+                assert_eq!(
+                    proof.v_at_r[qq],
+                    e_claims[2 * qq],
+                    "v_at_r (ad={ad}, n={n}, q={q})"
+                );
+                assert_eq!(
+                    proof.v_at_rbar[qq],
+                    e_claims[2 * qq + 1],
+                    "v_at_rbar (ad={ad}, n={n}, q={q})"
+                );
+            }
+        }
+    }
+
+    /// The mirror identity itself (Hotwire Lemma 4.1): a one-hot slice
+    /// satisfies `ẽ(r)·ẽ(r̄) = π_w(r)` at every point, and every non-one-hot
+    /// slice — all-zero, a collision, a non-bit entry — violates it at a
+    /// random point with the Lemma's `2w/|F|` bound. This is the
+    /// mathematical core that lets the check replace both the Δ* collision
+    /// check and the sum-to-one argument.
+    #[test]
+    fn mirror_identity_characterizes_one_hot() {
+        use magnetar_field::eval_mle;
+        let mut rng = rand::rng();
+        for w in [1usize, 2, 3, 5, 8] {
+            let n = 1usize << w;
+            let r: Vec<Gf128> = (0..w).map(|_| rg(&mut rng)).collect();
+            let rbar = crate::mirror_point(&r);
+            let pi = crate::mirror_pi(&r);
+            // (a) every one-hot vector passes at every point.
+            for y in 0..n {
+                let mut e = vec![ZERO; n];
+                e[y] = ONE;
+                let vr = eval_mle(&e, &r);
+                let vb = eval_mle(&e, &rbar);
+                assert_eq!(mul(vr, vb), pi, "one-hot y={y} w={w}");
+            }
+            // (b) the all-zero vector fails (this is what the Δ*-based
+            // check could not see, and what forced the st1 argument).
+            let z = vec![ZERO; n];
+            assert_eq!(mul(eval_mle(&z, &r), eval_mle(&z, &rbar)), ZERO);
+            assert_ne!(ZERO, pi, "π_w(r) nonzero for random r");
+            // (c) collisions (two ones) fail at a random point.
+            for _ in 0..20 {
+                let (mut y1, mut y2);
+                use rand::RngExt;
+                loop {
+                    y1 = rng.random_range(0..n);
+                    y2 = rng.random_range(0..n);
+                    if y1 != y2 {
+                        break;
+                    }
+                }
+                let mut e = vec![ZERO; n];
+                e[y1] = ONE;
+                e[y2] = ONE;
+                let vr = eval_mle(&e, &r);
+                let vb = eval_mle(&e, &rbar);
+                assert_ne!(mul(vr, vb), pi, "collision w={w}");
+            }
+            // (d) non-bit entries fail (the identity pins every entry).
+            for _ in 0..20 {
+                let y = {
+                    use rand::RngExt;
+                    rng.random_range(0..n)
+                };
+                let mut e = vec![ZERO; n];
+                e[y] = ONE;
+                e[y] += rg(&mut rng); // a random field element, not a bit
+                let vr = eval_mle(&e, &r);
+                let vb = eval_mle(&e, &rbar);
+                assert_ne!(mul(vr, vb), pi, "non-bit entry w={w}");
+            }
+        }
+    }
+
+    /// The batched soundness shape: a batch containing one bad component
+    /// fails the batched identity at the sampled challenges — the `α_q`
+    /// separation prevents cross-component cancellation, and the random
+    /// `ρ` mixes the cycles (Lemma 4.2). We probe the honest-prover claim
+    /// directly: the true sum of the batched summand with the bad
+    /// component differs from `Σ_q α_q·π_q` for random challenges.
+    #[test]
+    fn mirror_batch_rejects_bad_components() {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let (ad, n, q) = (3usize, 4usize, 3usize);
+        let comps: Vec<crate::AddressComponent> =
+            (0..q).map(|_| random_one_hot(ad, n, &mut rng)).collect();
+        // Corrupt one component's slice at one cycle: a collision.
+        let bad_bits = {
+            let mut b = vec![false; (1usize << ad) * (1usize << n)];
+            let (j0, y1, y2) = (2usize, 1usize, 4usize);
+            b[y1 + j0 * (1usize << ad)] = true;
+            b[y2 + j0 * (1usize << ad)] = true;
+            b
+        };
+        let mut bad = comps.clone();
+        bad[1] = crate::AddressComponent::from_bits(ad, n, &bad_bits);
+        // The bad component's per-cycle slice at j0 is not one-hot: the
+        // mirror product at its extracted row is NOT the reference check
+        // (the honest identity would need it over the true slice).
+        let mut failures = 0;
+        for _ in 0..16 {
+            let (r_points, alphas, rho) = {
+                let mut t = magnetar_hash::Transcript::new("oh", &[b"test"]);
+                let (rp, al) = crate::sample_mirror_points(&mut t, &vec![ad; q], "oh");
+                (rp, al, t.challenge_field_vec("oh-rho", n))
+            };
+            // Honest sum over the TRUE (corrupted) tables.
+            let mut sum = ZERO;
+            let mut expect = ZERO;
+            for qq in 0..q {
+                let r = &r_points[qq];
+                let rbar = crate::mirror_point(r);
+                let comp = &bad[qq];
+                // True MLE rows: ẽ_j(r) = Σ_k eq(r, k)·comp(k, j).
+                let true_row = |pt: &[Gf128]| -> Vec<Gf128> {
+                    let eq = magnetar_field::EqBits::build(pt).values;
+                    (0..(1usize << n))
+                        .map(|j| {
+                            let mut acc = ZERO;
+                            for k in 0..(1usize << ad) {
+                                acc += mul(eq[k], comp.table[k + j * (1usize << ad)]);
+                            }
+                            acc
+                        })
+                        .collect()
+                };
+                let rows = true_row(r);
+                let rows_bar = true_row(&rbar);
+                let eq_rho = magnetar_field::EqBits::build(&rho).values;
+                for j in 0..(1usize << n) {
+                    sum += mul(eq_rho[j], mul(alphas[qq], mul(rows[j], rows_bar[j])));
+                }
+                expect += mul(alphas[qq], crate::mirror_pi(r));
+            }
+            if sum != expect {
+                failures += 1;
+            }
+        }
+        assert!(
+            failures >= 15,
+            "the batched identity must fail the corrupted batch (got {failures}/16)"
+        );
+        // The same probe over the honest components always passes.
+        for _ in 0..16 {
+            let (r_points, alphas, rho) = {
+                let mut t = magnetar_hash::Transcript::new("oh", &[b"test"]);
+                let (rp, al) = crate::sample_mirror_points(&mut t, &vec![ad; q], "oh");
+                (rp, al, t.challenge_field_vec("oh-rho", n))
+            };
+            let mut sum = ZERO;
+            let mut expect = ZERO;
+            for qq in 0..q {
+                let r = &r_points[qq];
+                let rbar = crate::mirror_point(r);
+                let comp = &comps[qq];
+                let true_row = |pt: &[Gf128]| -> Vec<Gf128> {
+                    let eq = magnetar_field::EqBits::build(pt).values;
+                    (0..(1usize << n))
+                        .map(|j| {
+                            let mut acc = ZERO;
+                            for k in 0..(1usize << ad) {
+                                acc += mul(eq[k], comp.table[k + j * (1usize << ad)]);
+                            }
+                            acc
+                        })
+                        .collect()
+                };
+                let rows = true_row(r);
+                let rows_bar = true_row(&rbar);
+                let eq_rho = magnetar_field::EqBits::build(&rho).values;
+                for j in 0..(1usize << n) {
+                    sum += mul(eq_rho[j], mul(alphas[qq], mul(rows[j], rows_bar[j])));
+                }
+                expect += mul(alphas[qq], crate::mirror_pi(r));
+            }
+            assert_eq!(sum, expect, "the honest batch must satisfy the identity");
         }
     }
 }
