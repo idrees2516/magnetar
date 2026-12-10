@@ -21,7 +21,9 @@ fn proof_size(p: &RingProof) -> usize {
     sz += 16; // terminal
     for q in &p.queries {
         for lvl in &q.levels {
-            sz += 3 * 16 + lvl.a_vals.len() * 16 + lvl.c_vals.len() * 16
+            sz += 3 * 16
+                + lvl.a_vals.len() * 16
+                + lvl.c_vals.len() * 16
                 + (lvl.a_path.len() + lvl.c_path.len()) * 32;
         }
     }
@@ -78,7 +80,9 @@ fn run(n: usize, deep: DeepParams, label: &str) {
     let (main_cw, main_tree, stmt) = commit_table(&params, &packed);
     let mut t = Transcript::new("ring", &[b"t"]);
     let t0 = std::time::Instant::now();
-    let proof = prove_ring_switch(&params, &main_cw, &main_tree, &packed, &r_a, &r_b, y, &mut t);
+    let proof = prove_ring_switch(
+        &params, &main_cw, &main_tree, &packed, &r_a, &r_b, y, &mut t,
+    );
     let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
     let sz = proof_size(&proof);
     let mut tv = Transcript::new("ring", &[b"t"]);
@@ -98,7 +102,8 @@ fn main() {
         .unwrap_or(14);
     println!("== The BEEP layer on the monolithic ring switch (k={DEEP_BENCH_K}, q=10) ==\n");
     let (ladder, lines) =
-        magnetar_pcs::deep_ladder(DEEP_BENCH_K, n, DeepParams::default().target_bits).expect("ladder");
+        magnetar_pcs::deep_ladder(DEEP_BENCH_K, n, DeepParams::default().target_bits)
+            .expect("ladder");
     let line = &lines[0];
     println!(
         "ladder: m={} threshold=2^{:.1} fold-grind={} bits (sample {:.0} bits, post-grind fold {:.0} bits, ~{:.0} hashes/round)\n",

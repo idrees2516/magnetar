@@ -170,6 +170,9 @@ fn main() {
         let ok = verify(&vk, &pub_in, &proof);
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         assert!(ok.is_ok(), "erc20 at T=2^{log2_t} must verify: {ok:?}");
+        // The accumulated phase totals (the discharge's fine-grained
+        // sub-timers), printed under MAGNETAR_TIME like the stream bench.
+        magnetar_zkvm::print_phase_totals(&format!("T=2^{log2_t}"));
         let stats = proof_stats(&pk, &proof);
         println!(
             "{:>7} {:>10} {:>10.0} {:>10.1} {:>12.0} {:>10.0} {:>12.1} {:>11.1}",

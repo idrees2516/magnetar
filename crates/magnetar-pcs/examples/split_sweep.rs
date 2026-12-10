@@ -22,9 +22,13 @@ fn main() {
     // Parameter bisect: default is m=3, bind=2, fold_grind=12, bind_grind=8,
     // query_grind=8, target=120. Each line toggles one.
     let env_deep = std::env::var("SWEEP_M").ok().and_then(|s| s.parse().ok());
-    let env_bind = std::env::var("SWEEP_BIND").ok().and_then(|s| s.parse().ok());
+    let env_bind = std::env::var("SWEEP_BIND")
+        .ok()
+        .and_then(|s| s.parse().ok());
     let env_fg = std::env::var("SWEEP_FG").ok().and_then(|s| s.parse().ok());
-    let env_target = std::env::var("SWEEP_TARGET").ok().and_then(|s| s.parse().ok());
+    let env_target = std::env::var("SWEEP_TARGET")
+        .ok()
+        .and_then(|s| s.parse().ok());
     let env_qg = std::env::var("SWEEP_QG").ok().and_then(|s| s.parse().ok());
     let base = magnetar_pcs::deep::DeepParams {
         samples: env_deep.unwrap_or(3),
@@ -36,13 +40,12 @@ fn main() {
     };
     println!(
         "params: m={} bind={} fg={} target={}",
-        base.samples, base.bind_points, env_fg.unwrap_or(12), base.target_bits
+        base.samples,
+        base.bind_points,
+        env_fg.unwrap_or(12),
+        base.target_bits
     );
-    let cases = [
-        (10usize, 1usize, 1usize),
-        (9, 2, 1),
-        (11, 1, 1),
-    ];
+    let cases = [(10usize, 1usize, 1usize), (9, 2, 1), (11, 1, 1)];
     for (n_s, sigma, k) in cases {
         let geo = SplitGeometry::new(n_s, sigma, k);
         let params = magnetar_pcs::eval::PcsParams {

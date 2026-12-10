@@ -20,6 +20,64 @@ MAGNETAR_TIME=1 cargo run --release -p magnetar-cli --bin magnetar-bench-big -- 
 cargo run --release -p magnetar-cli --bin magnetar -- profiles     # dual-rate tails
 ```
 
+## The 0.18.0 pass — the zisk parallel-study pass (measured on the 2-vCPU development container)
+
+The full zisk zkVM technique audit — what was transplanted, what was
+already present, what is queued with zisk's own measured anchors, and
+what was rejected as not post-quantum — is
+[`ZISK.md`](ZISK.md). The 0.18.0 release itself is the **parallel
+pass**: every remaining serial kernel of the prove path that the
+1-thread vs 2-thread phase profile exposed (the memory-checking
+twists, the witness fill, the proof-of-work grind) now runs as an
+order-free chunked reduction — **byte-identical proofs at every
+thread count** (three new cross-validation tests; one real ordering
+bug in the strict-prefix base was caught by the byte-identity test
+and fixed before landing). The verifier is unchanged; the tamper
+suite passes untouched.
+
+**The honest end-to-end verdict on this host.** An interleaved A/B
+(six runs per side, the 0.17.0 commit vs this one, same binaries
+rebuild) at the erc20-mixed-block 2^12 operating point:
+
+| | median cycles/s | note |
+|---|---|---|
+| 0.17.0 (Hotwire) | 11,438 | ±5% band across the six runs |
+| 0.18.0 (zisk pass) | 11,173 | statistically indistinguishable |
+
+The end-to-end wall on 2 cloud vCPUs is noise-bound: the parallelized
+phases are ~15% of the clock, the rest is already-parallel
+(the VS window/engine, the discharge group folds), memory-bound
+(the discharge word-fold's 2.6M random reads into a 42 MB packed
+table — the intra-group split was measured and **reverted**, pure
+overhead), or protocol-sequential (transcript ordering). The
+per-phase ratios the pass does deliver, measured 1-thread → 2-thread
+on the same binary:
+
+| phase (2^12 erc20) | 1 thread | 2 threads | speedup |
+|---|---|---|---|
+| twist `port-k-rounds` (the address-sharded two-pass scan) | 18.7 ms | 14.6 ms | 1.28× |
+| `tw-port-read` (the port sum-checks' serial body) | 15.4 ms | 12.6 ms | 1.22× |
+| `tw-port-write` | 10.9 ms | 9.0 ms | 1.21× |
+| `1-execute+witness` (the instance-disjoint witness fill) | 27.5 ms | 20.8 ms | 1.32× |
+| 20 PoW grinds @ 12 bits (the batched block scan) | 34.1 ms | 22.7 ms | 1.50× |
+
+These kernels scale with core count — on a bigger host every worker
+joins the twist rounds, the witness fill, and the grind; on 2 vCPUs
+the host's serial floor is elsewhere, and the remaining gap is
+**algorithmic**, not threading: the zisk-measured anchors queued in
+[`ZISK.md`](ZISK.md) Part 3 (FROPS at −47% area, dual-mem lane
+packing at 11 cells/read, the cheap aggregation tree against the
+streaming root's 38–44% share) are the next levers.
+
+The standing table on this host (single runs, ±10% noise, every proof
+verified):
+
+| workload | T | prove | cycles/s | proof | verify |
+|---|---|---|---|---|---|
+| erc20-mixed-block | 2^12 | 367 ms | 11,161 | 473.9 KiB | 14.4 ms |
+| erc20-mixed-block (streaming, 2×2^12) | 2^13 | 1,500 ms | 5,461 | one shared tail | — |
+| alu-chain (bench-big) | 2^13 | 651 ms | 12,592 | 524.2 KiB | 17.6 ms |
+
 ## The 0.17.0 pass — the Hotwire batched mirror one-hot check (measured on the 2-vCPU development container)
 
 The Δ\* collision check + the sum-to-one (st1) argument → ONE batched

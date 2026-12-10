@@ -124,8 +124,18 @@ fn cmd_profiles() {
     {
         let c = &w.consistency;
         tail += c.values.iter().map(|_| 16).sum::<usize>();
-        tail += c.chunk_groups.iter().flat_map(|g| g.iter()).map(|_| 16).sum::<usize>();
-        tail += c.deep_groups.iter().flat_map(|g| g.iter()).map(|_| 16).sum::<usize>();
+        tail += c
+            .chunk_groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .map(|_| 16)
+            .sum::<usize>();
+        tail += c
+            .deep_groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .map(|_| 16)
+            .sum::<usize>();
         tail += (c.chunk_copath.len() + c.deep_copath.len()) * 32;
     }
     println!(

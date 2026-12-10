@@ -159,8 +159,7 @@ impl Grind {
 /// bound `N`, and threshold `t` (BEEP's `sample_bits`, ported verbatim).
 fn sample_bits(list: u64, variables: usize, samples: usize, line_bound: u64, t: u128) -> f64 {
     debug_assert!(t > u128::from(line_bound));
-    samples as f64 * (LOG_Q - (variables as f64).log2())
-        - 3.0 * (LOG_Q + (list as f64).log2())
+    samples as f64 * (LOG_Q - (variables as f64).log2()) - 3.0 * (LOG_Q + (list as f64).log2())
         + (t as f64).log2()
         + ((t - 1) as f64).log2()
         + ((t - u128::from(line_bound)) as f64).log2()
@@ -379,9 +378,7 @@ pub fn deep_ladder(
     // passes with probability ≤ ⌈log2 bind⌉/|F| per point, list-bounded.
     let bind_points = 2usize;
     let claim_numerator = list_size + 2;
-    let bind_grind_bits = ((claim_numerator as f64).log2() - slack)
-        .ceil()
-        .max(0.0) as u32;
+    let bind_grind_bits = ((claim_numerator as f64).log2() - slack).ceil().max(0.0) as u32;
     // The query draws: the grind adds the headroom the walk's per-level
     // catch leaves on top of the rejection-sampled positions.
     let query_grind_bits = 8u32;
@@ -486,10 +483,7 @@ impl DeepChain {
         // each of the two sites — four sequential doubling builds at the
         // level-0 geometry, the single most expensive DEEP site).
         let eqs = build_eq_tables(&pts);
-        let answers: Vec<Gf128> = eqs
-            .par_iter()
-            .map(|eq| dot_tables(table, eq))
-            .collect();
+        let answers: Vec<Gf128> = eqs.par_iter().map(|eq| dot_tables(table, eq)).collect();
         t.absorb_field(&format!("{label}-bind-ans"), &answers);
         let nonce = t.grind_pow(&format!("{label}-bind-pow"), grind.threshold());
         let zetas = t.challenge_field_vec(&format!("{label}-bind-zeta"), points);
@@ -568,7 +562,11 @@ impl DeepChain {
     /// weight pair while it is in cache). Parallel over 2^11-pair chunks;
     /// every accumulator is an XOR sum, so the reduction is
     /// order-independent.
-    fn fused_answers_message(&self, table: &[Gf128], eqs: &[Vec<Gf128>]) -> (Vec<Gf128>, [Gf128; 2]) {
+    fn fused_answers_message(
+        &self,
+        table: &[Gf128],
+        eqs: &[Vec<Gf128>],
+    ) -> (Vec<Gf128>, [Gf128; 2]) {
         debug_assert_eq!(table.len(), self.w.len());
         let m = eqs.len();
         let width = 2 + 2 * m;
@@ -691,20 +689,22 @@ impl DeepChain {
         // broadcast axpy per sample (the `par_bind_var` chunk discipline:
         // chunk-local kernels over global-index slices, scalar tails for
         // the sub-lane remainder).
-        w2.par_chunks_mut(1 << 10).enumerate().for_each(|(ci, chunk)| {
-            let base = ci << 10;
-            let src = &old[2 * base..2 * (base + chunk.len())];
-            let done = magnetar_field::avx::fold_pairs(chunk, src, r, chunk.len());
-            for k in done..chunk.len() {
-                let w0 = src[2 * k];
-                let w1 = src[2 * k + 1];
-                chunk[k] = w0 + mul(r, w0 + w1);
-            }
-            for (eq, &z) in eqs.iter().zip(zetas) {
-                let e = &eq[base..base + chunk.len()];
-                let _ = magnetar_field::avx::axpy_run(chunk, e, z, chunk.len());
-            }
-        });
+        w2.par_chunks_mut(1 << 10)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci << 10;
+                let src = &old[2 * base..2 * (base + chunk.len())];
+                let done = magnetar_field::avx::fold_pairs(chunk, src, r, chunk.len());
+                for k in done..chunk.len() {
+                    let w0 = src[2 * k];
+                    let w1 = src[2 * k + 1];
+                    chunk[k] = w0 + mul(r, w0 + w1);
+                }
+                for (eq, &z) in eqs.iter().zip(zetas) {
+                    let e = &eq[base..base + chunk.len()];
+                    let _ = magnetar_field::avx::axpy_run(chunk, e, z, chunk.len());
+                }
+            });
         self.w = w2;
         self.claim = round_value(self.claim, msg, r);
         for (j, &z) in zetas.iter().enumerate() {

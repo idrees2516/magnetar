@@ -49,6 +49,39 @@ use crate::twist::PortRun;
 use crate::{AddressComponent, TwistInstance};
 use magnetar_field::{bind_var, mul, par_bind_var, Gf128, ONE, ZERO};
 use magnetar_hash::Transcript;
+use rayon::prelude::*;
+
+// ---------------------------------------------------------------------------
+// The parallel-dispatch discipline (zisk's "rayon everywhere" memory
+// counters): every per-cycle loop below either (a) reduces a per-cycle
+// contribution into a fixed-width accumulator — GF(2^128) `+` is XOR, so a
+// chunked reduction is bit-identical to the sequential sum regardless of
+// scheduling — or (b) is a running (insert, read) accumulation over time,
+// which runs as the **two-pass address-sharded scan**: pass A tallies each
+// chunk's per-key insert totals (parallel), a tiny sequential base scan
+// turns them into per-chunk accumulator bases, and pass B replays each
+// chunk with the original in-order semantics on top of its base (parallel,
+// disjoint chunks). Every chunk sees exactly the inserts the sequential
+// scan would have in its accumulator at that point — the emitted round
+// messages are byte-identical, so the verifier is unchanged.
+// ---------------------------------------------------------------------------
+
+/// Cycles below this run the sequential kernels: per-cycle work is a
+/// handful of CLMULs, so below ~2k positions the rayon dispatch overhead
+/// dominates.
+const CYCLE_PAR_THRESHOLD: usize = 2048;
+
+/// The per-cycle chunk boundaries — one chunk per worker, `[(lo, hi)]`.
+#[inline]
+fn cycle_ranges(cycles: usize) -> Vec<(usize, usize)> {
+    if cycles < CYCLE_PAR_THRESHOLD {
+        return vec![(0, cycles)];
+    }
+    let n = rayon::current_num_threads().max(1).min(cycles);
+    (0..n)
+        .map(|c| (c * cycles / n, (c + 1) * cycles / n))
+        .collect()
+}
 
 /// `eq(c, b) = 1 + c + b` for a Boolean `b` (branch-free, char 2).
 #[inline]
@@ -177,20 +210,143 @@ impl TwistShared {
 
 /// The suffix sums `Σ_{j>jp} v[j]` (strict) or `Σ_{j≥jp} v[j]`
 /// (inclusive) — the `LT`-weighted row of the less-than table in `O(T)`.
+/// The chunked parallel prefix/suffix scan (GF(2^128) `+` is XOR, so the
+/// chunk locals + a base pass reproduce the sequential scan exactly).
 pub fn suffix_sums(v: &[Gf128], inclusive: bool) -> Vec<Gf128> {
     let n = v.len();
     let mut out = vec![ZERO; n];
-    let mut run = ZERO;
-    for jp in (0..n).rev() {
-        if inclusive {
-            run += v[jp];
+    if n < CYCLE_PAR_THRESHOLD {
+        let mut run = ZERO;
+        for jp in (0..n).rev() {
+            if inclusive {
+                run += v[jp];
+            }
+            out[jp] = run;
+            if !inclusive {
+                run += v[jp];
+            }
         }
-        out[jp] = run;
-        if !inclusive {
-            run += v[jp];
+        return out;
+    }
+    // Chunk locals: each chunk's own running suffix (in time-reversed
+    // order), plus its total for the base pass.
+    let ranges = cycle_ranges(n);
+    let locals: Vec<(Vec<Gf128>, Gf128)> = ranges
+        .par_iter()
+        .map(|&(lo, hi)| {
+            let mut l = vec![ZERO; hi - lo];
+            let mut run = ZERO;
+            let mut total = ZERO;
+            for jp in (lo..hi).rev() {
+                if inclusive {
+                    run += v[jp];
+                }
+                l[hi - 1 - jp] = run;
+                if !inclusive {
+                    run += v[jp];
+                }
+                total += v[jp];
+            }
+            // `l` is stored in forward order (index i ↔ cycle lo + i).
+            l.reverse();
+            (l, total)
+        })
+        .collect();
+    // The base pass + the parallel add: chunk c's base is the XOR of
+    // every LATER chunk's totals.
+    let mut base = ZERO;
+    for c in (0..ranges.len()).rev() {
+        let (lo, hi) = ranges[c];
+        let b = base;
+        for (i, o) in out[lo..hi].iter_mut().enumerate() {
+            *o = b + locals[c].0[i];
         }
+        base += locals[c].1;
     }
     out
+}
+
+/// One k-round's sequential kernel over cycles `[lo, hi)` on a GIVEN
+/// accumulator (the chunk's base): the original in-order
+/// insert→read→accumulate body, factored so the two-pass scan and the
+/// single-chunk path share it verbatim. Returns the round-message
+/// contributions `[c0, c1, c2]`.
+#[allow(clippy::too_many_arguments)]
+fn port_k_chunk(
+    lo: usize,
+    hi: usize,
+    acc0: &mut [Gf128],
+    acc1: &mut [Gf128],
+    shared: &TwistShared,
+    r_addr: &[usize],
+    raeq: &[Gf128],
+    wfaeq: &[Gf128],
+    inc_v: &[Gf128],
+    m0_v: &[Gf128],
+    inclusive: bool,
+    bit: usize,
+    shift: usize,
+) -> [Gf128; 3] {
+    let eq_c = &shared.eq_c;
+    let mut c0 = ZERO;
+    let mut c1 = ZERO;
+    let mut c2 = ZERO;
+    for u in lo..hi {
+        let qu = r_addr[u];
+        let wu = shared.w_addr[u];
+        // Insert the current cycle's write contribution:
+        // C(j') = WFAEQ·((1+wq_bit) + X)·INCv → (C0, C1).
+        let insert = |acc0: &mut [Gf128], acc1: &mut [Gf128]| {
+            let key = wu >> shift;
+            let base = mul(wfaeq[u], inc_v[u]);
+            acc0[key] += mul(ONE + Gf128(((wu >> bit) & 1) as u128), base);
+            acc1[key] += base;
+        };
+        if inclusive {
+            insert(acc0, acc1);
+        }
+        let s0 = acc0[qu >> shift];
+        let s1 = acc1[qu >> shift];
+        if !inclusive {
+            insert(acc0, acc1);
+        }
+        // RA's round factor: ((1+q_bit) + X)·eq_c·RAEQ.
+        let a_j = mul(
+            mul(eq_c[u], raeq[u]),
+            ONE + Gf128(((qu >> bit) & 1) as u128),
+        );
+        let b_j = mul(eq_c[u], raeq[u]);
+        // Val's round factor at the addressed (mixed) cell:
+        // V(X) = (m00 + X·(m00+m01)) + (s0 + X·s1).
+        let m00 = m0_v[(qu >> shift) << 1];
+        let m01 = m0_v[((qu >> shift) << 1) | 1];
+        let v0 = m00 + s0;
+        let v1 = (m00 + m01) + s1;
+        c0 += mul(a_j, v0);
+        c1 += mul(a_j, v1) + mul(b_j, v0);
+        c2 += mul(b_j, v1);
+    }
+    [c0, c1, c2]
+}
+
+/// One j-round pair position `i`'s contribution to the round message:
+/// each factor's MLE in the round variable is `v0 + X·(v0+v1)`, and the
+/// triple product's four X-coefficients accumulate by XOR.
+#[inline]
+fn port_j_pair(eqt: &[Gf128], rawt: &[Gf128], cumt: &[Gf128], i: usize, coeffs: &mut [Gf128; 4]) {
+    let e0 = eqt[i << 1];
+    let e1 = eqt[(i << 1) | 1];
+    let es = e0 + e1;
+    let r0 = rawt[i << 1];
+    let r1 = rawt[(i << 1) | 1];
+    let rs = r0 + r1;
+    let v0 = cumt[i << 1];
+    let v1 = cumt[(i << 1) | 1];
+    let vs = v0 + v1;
+    coeffs[0] += mul(mul(e0, r0), v0);
+    coeffs[1] += mul(mul(es, r0), v0) + mul(mul(e0, rs), v0) + mul(mul(e0, r0), vs);
+    coeffs[2] += mul(mul(es, rs), v0) + mul(mul(es, r0), vs) + mul(mul(e0, rs), vs);
+    coeffs[3] += mul(mul(es, rs), vs);
 }
 
 /// The linear port sum-check (read or write shape). Emits round messages
@@ -256,46 +412,78 @@ pub fn prove_port_linear(
         }
     }
     let _pt_k = Pt::new("port-k-rounds");
+    // The two-pass address-sharded scan (see the module header): pass A
+    // tallies each chunk's per-key insert totals in parallel, the base scan
+    // turns them into per-chunk accumulator bases, and pass B replays each
+    // chunk with the original insert/read ordering on top of its base. The
+    // per-chunk round-message contributions XOR-reduce — byte-identical to
+    // the sequential scan.
+    let k_ranges = cycle_ranges(cycles);
     for bit in 0..a {
         let shift = bit + 1;
         let suff_space = 1usize << (a - shift);
-        let mut acc0 = vec![ZERO; suff_space];
-        let mut acc1 = vec![ZERO; suff_space];
         let mut coeffs = [ZERO; 4];
-        for u in 0..cycles {
-            let qu = r_addr[u];
-            let wu = shared.w_addr[u];
-            // Insert the current cycle's write contribution:
-            // C(j') = WFAEQ·((1+wq_bit) + X)·INCv → (C0, C1).
-            let insert = |acc0: &mut Vec<Gf128>, acc1: &mut Vec<Gf128>| {
-                let key = wu >> shift;
-                let base = mul(wfaeq[u], inc_v[u]);
-                acc0[key] += mul(ONE + Gf128(((wu >> bit) & 1) as u128), base);
-                acc1[key] += base;
-            };
-            if inclusive {
-                insert(&mut acc0, &mut acc1);
-            }
-            let s0 = acc0[qu >> shift];
-            let s1 = acc1[qu >> shift];
-            if !inclusive {
-                insert(&mut acc0, &mut acc1);
-            }
-            // RA's round factor: ((1+q_bit) + X)·eq_c·RAEQ.
-            let a_j = mul(
-                mul(eq_c[u], raeq[u]),
-                ONE + Gf128(((qu >> bit) & 1) as u128),
+        if k_ranges.len() == 1 {
+            // The sequential kernel — also the small-T path (the chunk's
+            // base is the zero accumulator).
+            let (lo, hi) = k_ranges[0];
+            let mut acc0 = vec![ZERO; suff_space];
+            let mut acc1 = vec![ZERO; suff_space];
+            let ck = port_k_chunk(
+                lo, hi, &mut acc0, &mut acc1, shared, &r_addr, &raeq, &wfaeq, inc_v, &m0_v,
+                inclusive, bit, shift,
             );
-            let b_j = mul(eq_c[u], raeq[u]);
-            // Val's round factor at the addressed (mixed) cell:
-            // V(X) = (m00 + X·(m00+m01)) + (s0 + X·s1).
-            let m00 = m0_v[(qu >> shift) << 1];
-            let m01 = m0_v[((qu >> shift) << 1) | 1];
-            let v0 = m00 + s0;
-            let v1 = (m00 + m01) + s1;
-            coeffs[0] += mul(a_j, v0);
-            coeffs[1] += mul(a_j, v1) + mul(b_j, v0);
-            coeffs[2] += mul(b_j, v1);
+            coeffs[0] += ck[0];
+            coeffs[1] += ck[1];
+            coeffs[2] += ck[2];
+        } else {
+            // Pass A (parallel): the per-chunk per-key insert totals.
+            let ins: Vec<(Vec<Gf128>, Vec<Gf128>)> = k_ranges
+                .par_iter()
+                .map(|&(lo, hi)| {
+                    let mut t0 = vec![ZERO; suff_space];
+                    let mut t1 = vec![ZERO; suff_space];
+                    for u in lo..hi {
+                        let key = shared.w_addr[u] >> shift;
+                        let base = mul(wfaeq[u], inc_v[u]);
+                        t0[key] += mul(ONE + Gf128(((shared.w_addr[u] >> bit) & 1) as u128), base);
+                        t1[key] += base;
+                    }
+                    (t0, t1)
+                })
+                .collect();
+            // The base scan (sequential, O(chunks × keys)): chunk c's
+            // accumulator starts at the XOR of every EARLIER chunk's
+            // totals — exactly the sequential scan's state at the chunk
+            // boundary (pushed BEFORE the chunk's own totals).
+            let mut bases: Vec<(Vec<Gf128>, Vec<Gf128>)> = Vec::with_capacity(ins.len());
+            let mut acc0 = vec![ZERO; suff_space];
+            let mut acc1 = vec![ZERO; suff_space];
+            for (t0, t1) in &ins {
+                bases.push((acc0.clone(), acc1.clone()));
+                for k in 0..suff_space {
+                    acc0[k] += t0[k];
+                    acc1[k] += t1[k];
+                }
+            }
+            // Pass B (parallel): replay each chunk in order on its base.
+            let parts: Vec<[Gf128; 3]> = k_ranges
+                .par_iter()
+                .zip(&bases)
+                .map(|(&(lo, hi), (b0, b1))| {
+                    let mut acc0 = b0.clone();
+                    let mut acc1 = b1.clone();
+                    port_k_chunk(
+                        lo, hi, &mut acc0, &mut acc1, shared, &r_addr, &raeq, &wfaeq, inc_v, &m0_v,
+                        inclusive, bit, shift,
+                    )
+                })
+                .collect();
+            for p in parts {
+                coeffs[0] += p[0];
+                coeffs[1] += p[1];
+                coeffs[2] += p[2];
+            }
         }
         if rounds.is_empty() {
             debug_assert_eq!(
@@ -307,10 +495,25 @@ pub fn prove_port_linear(
         let c = absorb(&mut *t, &coeffs);
         rounds.push(coeffs.to_vec());
         challenges.push(c);
-        // Fold the per-cycle weights and the M0 view.
-        for u in 0..cycles {
-            raeq[u] = mul(raeq[u], eqb(c, (r_addr[u] >> bit) & 1 == 1));
-            wfaeq[u] = mul(wfaeq[u], eqb(c, (shared.w_addr[u] >> bit) & 1 == 1));
+        // Fold the per-cycle weights (elementwise per cycle index; the
+        // zipped chunk splits stay aligned on both weight tables).
+        if k_ranges.len() > 1 {
+            let chunk = (cycles / (rayon::current_num_threads().max(1) * 4)).clamp(512, cycles);
+            raeq.par_chunks_mut(chunk)
+                .zip(wfaeq.par_chunks_mut(chunk))
+                .enumerate()
+                .for_each(|(ci, (re, wf))| {
+                    for i in 0..re.len() {
+                        let u = ci * chunk + i;
+                        re[i] = mul(re[i], eqb(c, (r_addr[u] >> bit) & 1 == 1));
+                        wf[i] = mul(wf[i], eqb(c, (shared.w_addr[u] >> bit) & 1 == 1));
+                    }
+                });
+        } else {
+            for u in 0..cycles {
+                raeq[u] = mul(raeq[u], eqb(c, (r_addr[u] >> bit) & 1 == 1));
+                wfaeq[u] = mul(wfaeq[u], eqb(c, (shared.w_addr[u] >> bit) & 1 == 1));
+            }
         }
         bind_var(&mut m0_v, 0, c);
     }
@@ -318,11 +521,18 @@ pub fn prove_port_linear(
     drop(_pt_k);
     // ---- the post-k per-cycle state. ----
     let raw = raeq.clone(); // RA-MLE(r_k, j)
-    let w: Vec<Gf128> = eq_c
-        .iter()
-        .zip(raw.iter())
-        .map(|(&e, &r)| mul(e, r))
-        .collect();
+    let par_w = k_ranges.len() > 1;
+    let w: Vec<Gf128> = if par_w {
+        eq_c.par_iter()
+            .zip(raw.par_iter())
+            .map(|(&e, &r)| mul(e, r))
+            .collect()
+    } else {
+        eq_c.iter()
+            .zip(raw.iter())
+            .map(|(&e, &r)| mul(e, r))
+            .collect()
+    };
     let sj: Gf128 = w.iter().copied().sum();
     // M0k = M̂0(r_k, o): fold the full initial memory's address part —
     // the value row the o-rounds weight per round.
@@ -350,16 +560,43 @@ pub fn prove_port_linear(
     let bits = 1usize << ell;
     let mut d_o = vec![ZERO; bits];
     {
-        // P[u] = WFAEQ[u]·LTW[u] — the write-address × less-than weight.
-        for u in 0..cycles {
-            let p = mul(wfaeq[u], ltw[u]);
-            if p == ZERO {
-                continue;
+        // P[u] = WFAEQ[u]·LTW[u] — the write-address × less-than weight;
+        // per-cycle dots chunk-reduce (the XOR merge is order-free).
+        if par_w {
+            let d_parts: Vec<Vec<Gf128>> = k_ranges
+                .par_iter()
+                .map(|&(lo, hi)| {
+                    let mut d = vec![ZERO; bits];
+                    for u in lo..hi {
+                        let p = mul(wfaeq[u], ltw[u]);
+                        if p == ZERO {
+                            continue;
+                        }
+                        let mut word = shared.inc_packed[u];
+                        while word != 0 {
+                            d[word.trailing_zeros() as usize] += p;
+                            word &= word - 1;
+                        }
+                    }
+                    d
+                })
+                .collect();
+            for d in &d_parts {
+                for (o, &x) in d.iter().enumerate() {
+                    d_o[o] += x;
+                }
             }
-            let mut word = shared.inc_packed[u];
-            while word != 0 {
-                d_o[word.trailing_zeros() as usize] += p;
-                word &= word - 1;
+        } else {
+            for u in 0..cycles {
+                let p = mul(wfaeq[u], ltw[u]);
+                if p == ZERO {
+                    continue;
+                }
+                let mut word = shared.inc_packed[u];
+                while word != 0 {
+                    d_o[word.trailing_zeros() as usize] += p;
+                    word &= word - 1;
+                }
             }
         }
     }
@@ -418,24 +655,81 @@ pub fn prove_port_linear(
     for o in 0..bits {
         m0s += mul(hist[o], m0v[o]);
     }
-    let inc_final: Vec<Gf128> = shared
-        .inc_packed
-        .iter()
-        .map(|&word| {
-            let mut acc = ZERO;
-            let mut w = word;
-            while w != 0 {
-                acc += hist[w.trailing_zeros() as usize];
-                w &= w - 1;
-            }
-            acc
-        })
-        .collect();
+    let inc_final: Vec<Gf128> = if par_w {
+        shared
+            .inc_packed
+            .par_iter()
+            .map(|&word| {
+                let mut acc = ZERO;
+                let mut w = word;
+                while w != 0 {
+                    acc += hist[w.trailing_zeros() as usize];
+                    w &= w - 1;
+                }
+                acc
+            })
+            .collect()
+    } else {
+        shared
+            .inc_packed
+            .iter()
+            .map(|&word| {
+                let mut acc = ZERO;
+                let mut w = word;
+                while w != 0 {
+                    acc += hist[w.trailing_zeros() as usize];
+                    w &= w - 1;
+                }
+                acc
+            })
+            .collect()
+    };
     // ---- j-rounds: everything is a T-vector. ----
     let _pt_j = Pt::new("port-j-rounds");
-    // CUM(j) = M̂0(r_k,r_v) + Σ_{j'<j(≤)} WFAw(j')·Înc(r_v, j').
+    // CUM(j) = M̂0(r_k,r_v) + Σ_{j'<j(≤)} WFAw(j')·Înc(r_v, j') — the
+    // chunked prefix scan: each chunk computes its local running XOR,
+    // the chunk totals give every chunk's base, and the parallel pass
+    // adds `m0s + base` onto each chunk's local prefix (identical to the
+    // sequential scan's running accumulator at every cycle).
     let mut cum = vec![ZERO; cycles];
-    {
+    if par_w {
+        let locals: Vec<Vec<Gf128>> = k_ranges
+            .par_iter()
+            .map(|&(lo, hi)| {
+                let mut l = vec![ZERO; hi - lo];
+                let mut run = ZERO;
+                for (i, u) in (lo..hi).enumerate() {
+                    let wiv = mul(wfaeq[u], inc_final[u]);
+                    if inclusive {
+                        run += wiv;
+                    }
+                    l[i] = run;
+                    if !inclusive {
+                        run += wiv;
+                    }
+                }
+                l
+            })
+            .collect();
+        let mut base = ZERO;
+        for (c, &(lo, hi)) in k_ranges.iter().enumerate() {
+            let b = base + m0s;
+            for (i, v) in cum[lo..hi].iter_mut().enumerate() {
+                *v = b + locals[c][i];
+            }
+            // This chunk's full contribution to the next base (the
+            // inclusive prefix at its last cycle).
+            let last = locals[c][hi - lo - 1];
+            if !inclusive {
+                // base += the whole chunk's local strict-total
+                // (xor(wiv[lo..hi-1)) = `last`) plus the final cycle's
+                // wiv — i.e. xor(wiv[lo..hi)).
+                base += last + mul(wfaeq[hi - 1], inc_final[hi - 1]);
+            } else {
+                base += last;
+            }
+        }
+    } else {
         let mut run = ZERO;
         for u in 0..cycles {
             let wiv = mul(wfaeq[u], inc_final[u]);
@@ -454,21 +748,30 @@ pub fn prove_port_linear(
     for _ in 0..n {
         let half = eqt.len() / 2;
         let mut coeffs = [ZERO; 4];
-        for i in 0..half {
-            // Each factor's MLE in the round variable: v0 + X·(v0+v1).
-            let e0 = eqt[i << 1];
-            let e1 = eqt[(i << 1) | 1];
-            let es = e0 + e1;
-            let r0 = rawt[i << 1];
-            let r1 = rawt[(i << 1) | 1];
-            let rs = r0 + r1;
-            let v0 = cumt[i << 1];
-            let v1 = cumt[(i << 1) | 1];
-            let vs = v0 + v1;
-            coeffs[0] += mul(mul(e0, r0), v0);
-            coeffs[1] += mul(mul(es, r0), v0) + mul(mul(e0, rs), v0) + mul(mul(e0, r0), vs);
-            coeffs[2] += mul(mul(es, rs), v0) + mul(mul(es, r0), vs) + mul(mul(e0, rs), vs);
-            coeffs[3] += mul(mul(es, rs), vs);
+        if half >= CYCLE_PAR_THRESHOLD {
+            // The pair loop chunk-reduces — every accumulator is an XOR
+            // sum, so the parallel split is bit-identical.
+            let chunk = (half / (rayon::current_num_threads().max(1) * 4)).clamp(512, half);
+            let parts: Vec<[Gf128; 4]> = (0..half)
+                .into_par_iter()
+                .chunks(chunk)
+                .map(|is| {
+                    let mut cc = [ZERO; 4];
+                    for i in is {
+                        port_j_pair(&eqt, &rawt, &cumt, i, &mut cc);
+                    }
+                    cc
+                })
+                .collect();
+            for p in parts {
+                for k in 0..4 {
+                    coeffs[k] += p[k];
+                }
+            }
+        } else {
+            for i in 0..half {
+                port_j_pair(&eqt, &rawt, &cumt, i, &mut coeffs);
+            }
         }
         for k in 0..4 {
             coeffs[k] = mul(eqf, coeffs[k]);
@@ -553,24 +856,55 @@ pub fn prove_bus_phi_linear(
         t.challenge_field(label)
     };
 
-    // ---- k-rounds: the one-hot kill against the folded bus row. ----
+    // ---- k-rounds: the one-hot kill against the folded bus row (the
+    // per-cycle contributions chunk-reduce; the fold is elementwise). ----
+    let ranges = cycle_ranges(cycles);
     for bit in 0..a {
         let shift = bit + 1;
         let mut coeffs = [ZERO; 6];
-        for u in 0..cycles {
-            let qu = q[u];
-            let a_j = mul(
-                mul(eq_c[u], raeq[u]),
-                ONE + Gf128(((qu >> bit) & 1) as u128),
-            );
-            let b_j = mul(eq_c[u], raeq[u]);
-            let bw0 = eqw[(qu >> shift) << 1];
-            let bw1 = eqw[((qu >> shift) << 1) | 1];
-            let bws = bw0 + bw1;
-            // (A + X·B)·(bw0 + X·bws) + α₀·(A + X·B).
-            coeffs[0] += mul(a_j, bw0) + mul(alpha0, a_j);
-            coeffs[1] += mul(a_j, bws) + mul(b_j, bw0) + mul(alpha0, b_j);
-            coeffs[2] += mul(b_j, bws);
+        if ranges.len() > 1 {
+            let parts: Vec<[Gf128; 3]> = ranges
+                .par_iter()
+                .map(|&(lo, hi)| {
+                    let mut cc = [ZERO; 3];
+                    for u in lo..hi {
+                        let qu = q[u];
+                        let a_j = mul(
+                            mul(eq_c[u], raeq[u]),
+                            ONE + Gf128(((qu >> bit) & 1) as u128),
+                        );
+                        let b_j = mul(eq_c[u], raeq[u]);
+                        let bw0 = eqw[(qu >> shift) << 1];
+                        let bw1 = eqw[((qu >> shift) << 1) | 1];
+                        let bws = bw0 + bw1;
+                        cc[0] += mul(a_j, bw0) + mul(alpha0, a_j);
+                        cc[1] += mul(a_j, bws) + mul(b_j, bw0) + mul(alpha0, b_j);
+                        cc[2] += mul(b_j, bws);
+                    }
+                    cc
+                })
+                .collect();
+            for p in parts {
+                coeffs[0] += p[0];
+                coeffs[1] += p[1];
+                coeffs[2] += p[2];
+            }
+        } else {
+            for u in 0..cycles {
+                let qu = q[u];
+                let a_j = mul(
+                    mul(eq_c[u], raeq[u]),
+                    ONE + Gf128(((qu >> bit) & 1) as u128),
+                );
+                let b_j = mul(eq_c[u], raeq[u]);
+                let bw0 = eqw[(qu >> shift) << 1];
+                let bw1 = eqw[((qu >> shift) << 1) | 1];
+                let bws = bw0 + bw1;
+                // (A + X·B)·(bw0 + X·bws) + α₀·(A + X·B).
+                coeffs[0] += mul(a_j, bw0) + mul(alpha0, a_j);
+                coeffs[1] += mul(a_j, bws) + mul(b_j, bw0) + mul(alpha0, b_j);
+                coeffs[2] += mul(b_j, bws);
+            }
         }
         if rounds.is_empty() {
             debug_assert_eq!(
@@ -582,8 +916,14 @@ pub fn prove_bus_phi_linear(
         let c = absorb(&mut *t, &coeffs);
         rounds.push(coeffs.to_vec());
         challenges.push(c);
-        for u in 0..cycles {
-            raeq[u] = mul(raeq[u], eqb(c, (q[u] >> bit) & 1 == 1));
+        if ranges.len() > 1 {
+            raeq.par_iter_mut().enumerate().for_each(|(u, r)| {
+                *r = mul(*r, eqb(c, (q[u] >> bit) & 1 == 1));
+            });
+        } else {
+            for u in 0..cycles {
+                raeq[u] = mul(raeq[u], eqb(c, (q[u] >> bit) & 1 == 1));
+            }
         }
         bind_var(&mut eqw, 0, c);
     }
@@ -649,14 +989,40 @@ pub fn prove_bus_phi_linear(
     for _ in 0..n {
         let half = eqt.len() / 2;
         let mut coeffs = [ZERO; 6];
-        for i in 0..half {
-            let e0 = eqt[i << 1];
-            let es = e0 + eqt[(i << 1) | 1];
-            let r0 = rawt[i << 1];
-            let rs = r0 + rawt[(i << 1) | 1];
-            coeffs[0] += mul(mul(e0, r0), g_const);
-            coeffs[1] += mul(mul(e0, rs) + mul(es, r0), g_const);
-            coeffs[2] += mul(mul(es, rs), g_const);
+        if half >= CYCLE_PAR_THRESHOLD {
+            let chunk = (half / (rayon::current_num_threads().max(1) * 4)).clamp(512, half);
+            let parts: Vec<[Gf128; 3]> = (0..half)
+                .into_par_iter()
+                .chunks(chunk)
+                .map(|is| {
+                    let mut cc = [ZERO; 3];
+                    for i in is {
+                        let e0 = eqt[i << 1];
+                        let es = e0 + eqt[(i << 1) | 1];
+                        let r0 = rawt[i << 1];
+                        let rs = r0 + rawt[(i << 1) | 1];
+                        cc[0] += mul(mul(e0, r0), g_const);
+                        cc[1] += mul(mul(e0, rs) + mul(es, r0), g_const);
+                        cc[2] += mul(mul(es, rs), g_const);
+                    }
+                    cc
+                })
+                .collect();
+            for p in parts {
+                coeffs[0] += p[0];
+                coeffs[1] += p[1];
+                coeffs[2] += p[2];
+            }
+        } else {
+            for i in 0..half {
+                let e0 = eqt[i << 1];
+                let es = e0 + eqt[(i << 1) | 1];
+                let r0 = rawt[i << 1];
+                let rs = r0 + rawt[(i << 1) | 1];
+                coeffs[0] += mul(mul(e0, r0), g_const);
+                coeffs[1] += mul(mul(e0, rs) + mul(es, r0), g_const);
+                coeffs[2] += mul(mul(es, rs), g_const);
+            }
         }
         let e = absorb(&mut *t, &coeffs);
         rounds.push(coeffs.to_vec());
@@ -722,21 +1088,49 @@ pub fn prove_psi_linear(
         t.absorb_bytes(label, &buf);
         t.challenge_field(label)
     };
-    // ---- k-rounds. ----
+    // ---- k-rounds (the per-cycle contributions chunk-reduce). ----
+    let ranges = cycle_ranges(cycles);
     for bit in 0..a {
         let shift = bit + 1;
         let mut coeffs = vec![ZERO; ncoef];
-        for u in 0..cycles {
-            let a_j = mul(
-                mul(eq_c[u], raeq[u]),
-                ONE + Gf128(((q[u] >> bit) & 1) as u128),
-            );
-            let b_j = mul(eq_c[u], raeq[u]);
-            let p0 = psik[(q[u] >> shift) << 1];
-            let p1 = psik[((q[u] >> shift) << 1) | 1];
-            coeffs[0] += mul(a_j, p0);
-            coeffs[1] += mul(a_j, p0 + p1) + mul(b_j, p0);
-            coeffs[2] += mul(b_j, p0 + p1);
+        if ranges.len() > 1 {
+            let parts: Vec<[Gf128; 3]> = ranges
+                .par_iter()
+                .map(|&(lo, hi)| {
+                    let mut cc = [ZERO; 3];
+                    for u in lo..hi {
+                        let a_j = mul(
+                            mul(eq_c[u], raeq[u]),
+                            ONE + Gf128(((q[u] >> bit) & 1) as u128),
+                        );
+                        let b_j = mul(eq_c[u], raeq[u]);
+                        let p0 = psik[(q[u] >> shift) << 1];
+                        let p1 = psik[((q[u] >> shift) << 1) | 1];
+                        cc[0] += mul(a_j, p0);
+                        cc[1] += mul(a_j, p0 + p1) + mul(b_j, p0);
+                        cc[2] += mul(b_j, p0 + p1);
+                    }
+                    cc
+                })
+                .collect();
+            for p in parts {
+                coeffs[0] += p[0];
+                coeffs[1] += p[1];
+                coeffs[2] += p[2];
+            }
+        } else {
+            for u in 0..cycles {
+                let a_j = mul(
+                    mul(eq_c[u], raeq[u]),
+                    ONE + Gf128(((q[u] >> bit) & 1) as u128),
+                );
+                let b_j = mul(eq_c[u], raeq[u]);
+                let p0 = psik[(q[u] >> shift) << 1];
+                let p1 = psik[((q[u] >> shift) << 1) | 1];
+                coeffs[0] += mul(a_j, p0);
+                coeffs[1] += mul(a_j, p0 + p1) + mul(b_j, p0);
+                coeffs[2] += mul(b_j, p0 + p1);
+            }
         }
         if rounds.is_empty() {
             debug_assert_eq!(
@@ -748,8 +1142,14 @@ pub fn prove_psi_linear(
         let c = absorb(&mut *t, &coeffs, label);
         rounds.push(coeffs);
         challenges.push(c);
-        for u in 0..cycles {
-            raeq[u] = mul(raeq[u], eqb(c, (q[u] >> bit) & 1 == 1));
+        if ranges.len() > 1 {
+            raeq.par_iter_mut().enumerate().for_each(|(u, r)| {
+                *r = mul(*r, eqb(c, (q[u] >> bit) & 1 == 1));
+            });
+        } else {
+            for u in 0..cycles {
+                raeq[u] = mul(raeq[u], eqb(c, (q[u] >> bit) & 1 == 1));
+            }
         }
         bind_var(&mut psik, 0, c);
     }
@@ -1071,32 +1471,81 @@ pub fn prove_onehot_batched_linear(
         let w = magnetar_field::EqBits::build(&rho[b + 1..]).values;
         debug_assert_eq!(w.len(), half);
         let a_const = ONE + rho[b];
-        // Per component: S_k(q) = Σ_i w_i · pair-product coefficient k.
-        let mut s0 = vec![ZERO; q];
-        let mut s1 = vec![ZERO; q];
-        let mut s2 = vec![ZERO; q];
-        for i in 0..half {
-            let wi = w[i];
-            for qq in 0..q {
-                // Increasing order: the round binds the table's variable
-                // 0 — the pair is (t[2i], t[2i+1]), position i = bits
-                // b+1..n-1.
-                let a0 = tabs[qq][i << 1];
-                let a1 = tabs[qq][(i << 1) | 1];
-                let b0 = tabs_bar[qq][i << 1];
-                let b1 = tabs_bar[qq][(i << 1) | 1];
-                // The pair product's three X-coefficients: 4 CLMULs.
-                let p = mul(a0, b0); // a0·b0
-                let c1 = mul(a0, b1);
-                let c2 = mul(a1, b0);
-                let u = c1 + c2; // a0·b1 + a1·b0
-                let st = mul(a0 + a1, b0 + b1); // s·t
-                                                // 3 weighted CLMULs.
-                s0[qq] += mul(wi, p);
-                s1[qq] += mul(wi, u);
-                s2[qq] += mul(wi, st);
+        // Per component: S_k(q) = Σ_i w_i · pair-product coefficient k
+        // — the i-loop chunk-reduces (XOR accumulators, order-free).
+        let par_round = half >= CYCLE_PAR_THRESHOLD;
+        let s_parts: Vec<Vec<Vec<Gf128>>> = if par_round {
+            let chunk = (half / (rayon::current_num_threads().max(1) * 4)).clamp(512, half);
+            (0..half)
+                .into_par_iter()
+                .chunks(chunk)
+                .map(|is| {
+                    let mut s0 = vec![ZERO; q];
+                    let mut s1 = vec![ZERO; q];
+                    let mut s2 = vec![ZERO; q];
+                    for i in is {
+                        let wi = w[i];
+                        for qq in 0..q {
+                            let a0 = tabs[qq][i << 1];
+                            let a1 = tabs[qq][(i << 1) | 1];
+                            let b0 = tabs_bar[qq][i << 1];
+                            let b1 = tabs_bar[qq][(i << 1) | 1];
+                            let p = mul(a0, b0);
+                            let c1 = mul(a0, b1);
+                            let c2 = mul(a1, b0);
+                            let u = c1 + c2;
+                            let st = mul(a0 + a1, b0 + b1);
+                            s0[qq] += mul(wi, p);
+                            s1[qq] += mul(wi, u);
+                            s2[qq] += mul(wi, st);
+                        }
+                    }
+                    vec![s0, s1, s2]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (s0, s1, s2): (Vec<Gf128>, Vec<Gf128>, Vec<Gf128>) = if par_round {
+            let mut s0 = vec![ZERO; q];
+            let mut s1 = vec![ZERO; q];
+            let mut s2 = vec![ZERO; q];
+            for part in &s_parts {
+                for qq in 0..q {
+                    s0[qq] += part[0][qq];
+                    s1[qq] += part[1][qq];
+                    s2[qq] += part[2][qq];
+                }
             }
-        }
+            (s0, s1, s2)
+        } else {
+            let mut s0 = vec![ZERO; q];
+            let mut s1 = vec![ZERO; q];
+            let mut s2 = vec![ZERO; q];
+            for i in 0..half {
+                let wi = w[i];
+                for qq in 0..q {
+                    // Increasing order: the round binds the table's variable
+                    // 0 — the pair is (t[2i], t[2i+1]), position i = bits
+                    // b+1..n-1.
+                    let a0 = tabs[qq][i << 1];
+                    let a1 = tabs[qq][(i << 1) | 1];
+                    let b0 = tabs_bar[qq][i << 1];
+                    let b1 = tabs_bar[qq][(i << 1) | 1];
+                    // The pair product's three X-coefficients: 4 CLMULs.
+                    let p = mul(a0, b0); // a0·b0
+                    let c1 = mul(a0, b1);
+                    let c2 = mul(a1, b0);
+                    let u = c1 + c2; // a0·b1 + a1·b0
+                    let st = mul(a0 + a1, b0 + b1); // s·t
+                                                    // 3 weighted CLMULs.
+                    s0[qq] += mul(wi, p);
+                    s1[qq] += mul(wi, u);
+                    s2[qq] += mul(wi, st);
+                }
+            }
+            (s0, s1, s2)
+        };
         // T_k = Σ_q α_q·S_k(q), then m(X) = eqv·((1+ρ_b) + X)·(T0 + X·T1 + X²·T2).
         let mut t0 = ZERO;
         let mut t1 = ZERO;
@@ -1370,6 +1819,74 @@ pub fn prove_cross_step_s1_linear(
 // The sum-to-one (st1) argument is GONE: the mirror one-hot check
 // (Hotwire Lemma 4.1) rejects the all-zero component directly — the
 // nonzero claim Σ_q α_q·π_wq(r_q) makes the identity inhomogeneous.
+
+#[cfg(test)]
+mod cum_tests {
+    use super::*;
+
+    /// The chunked CUM scan must reproduce the sequential scan exactly at
+    /// both inclusive settings (the debug harness for the j-rounds' CUM).
+    #[test]
+    fn chunked_cum_matches_sequential() {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let cycles = 1usize << 12;
+        let wfaeq: Vec<Gf128> = (0..cycles).map(|_| Gf128(rng.random::<u128>())).collect();
+        let inc_final: Vec<Gf128> = (0..cycles).map(|_| Gf128(rng.random::<u128>())).collect();
+        let m0s = Gf128(rng.random::<u128>());
+        let k_ranges = cycle_ranges(cycles);
+        assert!(k_ranges.len() > 1, "the parallel path must fire");
+        for &inclusive in &[false, true] {
+            // Sequential reference.
+            let mut cum_ref = vec![ZERO; cycles];
+            let mut run = ZERO;
+            for u in 0..cycles {
+                let wiv = mul(wfaeq[u], inc_final[u]);
+                if inclusive {
+                    run += wiv;
+                }
+                cum_ref[u] = m0s + run;
+                if !inclusive {
+                    run += wiv;
+                }
+            }
+            // The chunked path (mirrors prove_port_linear's).
+            let locals: Vec<Vec<Gf128>> = k_ranges
+                .par_iter()
+                .map(|&(lo, hi)| {
+                    let mut l = vec![ZERO; hi - lo];
+                    let mut run = ZERO;
+                    for (i, u) in (lo..hi).enumerate() {
+                        let wiv = mul(wfaeq[u], inc_final[u]);
+                        if inclusive {
+                            run += wiv;
+                        }
+                        l[i] = run;
+                        if !inclusive {
+                            run += wiv;
+                        }
+                    }
+                    l
+                })
+                .collect();
+            let mut cum = vec![ZERO; cycles];
+            let mut base = ZERO;
+            for (c, &(lo, hi)) in k_ranges.iter().enumerate() {
+                let b = base + m0s;
+                for (i, v) in cum[lo..hi].iter_mut().enumerate() {
+                    *v = b + locals[c][i];
+                }
+                let last = locals[c][hi - lo - 1];
+                if !inclusive {
+                    base += last + mul(wfaeq[hi - 1], inc_final[hi - 1]);
+                } else {
+                    base += last;
+                }
+            }
+            assert_eq!(cum, cum_ref, "inclusive={inclusive}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod onehot_tests {

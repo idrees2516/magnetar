@@ -363,6 +363,16 @@ impl Transcript {
     /// buffer discipline): no per-candidate serialization, allocation,
     /// or re-absorption of the prefix — byte-identical probes at a
     /// fraction of the per-hash cost.
+    ///
+    /// The search itself runs as the **batched block scan** (zisk's
+    /// "rayon everywhere" discipline): one batch is `workers × block`
+    /// consecutive nonces, each worker scans its block IN ORDER and
+    /// reports its block's least passing nonce, and the batch reduces to
+    /// the minimum. The first batch that contains any hit contains the
+    /// global least nonce (every nonce in a later batch is strictly
+    /// larger, and every earlier batch held none), so the parallel result
+    /// is EXACTLY the sequential least nonce — byte-identical proofs on
+    /// every thread count.
     pub fn grind_pow(&mut self, label: &str, threshold: u64) -> u64 {
         let mut nonce = 0u64;
         if threshold != u64::MAX {
@@ -385,14 +395,49 @@ impl Transcript {
             });
             let mut base = Sha3_256::new();
             base.update(&prefix);
-            loop {
-                let mut cand = base.clone();
-                cand.update(&nonce.to_le_bytes());
-                let d: [u8; DIGEST] = cand.finalize().into();
-                if u64::from_le_bytes(d[0..8].try_into().unwrap()) < threshold {
-                    break;
+            let workers = rayon::current_num_threads().max(1);
+            if workers > 1 {
+                const BLOCK: u64 = 512;
+                let mut batch_start = 0u64;
+                'batches: loop {
+                    let hits: Vec<Option<u64>> = (0..workers)
+                        .into_par_iter()
+                        .map(|w| {
+                            let lo = batch_start + (w as u64) * BLOCK;
+                            let hi = lo + BLOCK;
+                            let mut hit = None;
+                            for u in lo..hi {
+                                let mut cand = base.clone();
+                                cand.update(u.to_le_bytes());
+                                let d: [u8; DIGEST] = cand.finalize().into();
+                                if u64::from_le_bytes(d[0..8].try_into().unwrap()) < threshold {
+                                    // The block scans in order: the first
+                                    // hit IS the block's least nonce.
+                                    hit = Some(u);
+                                    break;
+                                }
+                            }
+                            hit
+                        })
+                        .collect();
+                    if let Some(min) = hits.into_iter().flatten().min() {
+                        nonce = min;
+                        break 'batches;
+                    }
+                    batch_start = batch_start
+                        .checked_add((workers as u64) * BLOCK)
+                        .expect("pow nonce space exhausted");
                 }
-                nonce = nonce.checked_add(1).expect("pow nonce space exhausted");
+            } else {
+                loop {
+                    let mut cand = base.clone();
+                    cand.update(nonce.to_le_bytes());
+                    let d: [u8; DIGEST] = cand.finalize().into();
+                    if u64::from_le_bytes(d[0..8].try_into().unwrap()) < threshold {
+                        break;
+                    }
+                    nonce = nonce.checked_add(1).expect("pow nonce space exhausted");
+                }
             }
         }
         self.absorb_u64(label, nonce);
@@ -1002,6 +1047,46 @@ impl MerkleTree {
 
 #[cfg(test)]
 mod tests {
+    /// The parallel grind must return EXACTLY the sequential least passing
+    /// nonce (the batched block scan's min-of-block-minima argument) —
+    /// byte-identical transcripts on every thread count.
+    #[test]
+    fn parallel_grind_byte_identical() {
+        let run = |threads: usize, threshold: u64| -> (u64, [u8; DIGEST]) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut t = Transcript::new("grind-x", &[b"ctx"]);
+                t.absorb_field("warm", &[magnetar_field::Gf128(0x1234)]);
+                let nonce = t.grind_pow("pow", threshold);
+                let dig = t.state_digest();
+                (nonce, dig)
+            })
+        };
+        for &bits in &[0usize, 4, 8, 10, 12, 13] {
+            let threshold = if bits == 0 {
+                u64::MAX
+            } else {
+                u64::MAX >> bits
+            };
+            let (n1, d1) = run(1, threshold);
+            let (n2, d2) = run(2, threshold);
+            let (n4, d4) = run(4, threshold);
+            assert_eq!(
+                n1, n2,
+                "least nonce must be thread-independent (bits={bits})"
+            );
+            assert_eq!(
+                n1, n4,
+                "least nonce must be thread-independent (bits={bits})"
+            );
+            assert_eq!(d1, d2, "transcript digest (bits={bits})");
+            assert_eq!(d1, d4, "transcript digest (bits={bits})");
+        }
+    }
+
     /// The prefix-path digests must be bit-identical to the generic
     /// parts form (the optimization changes speed only).
     #[test]

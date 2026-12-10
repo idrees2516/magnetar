@@ -4,8 +4,8 @@
 //! fallback bug.
 
 use magnetar_field::{mul, Gf128};
-use magnetar_sumcheck::{BindOrder, SumcheckSpec, SumcheckProver, Term};
 use magnetar_sumcheck::public::EqFactor;
+use magnetar_sumcheck::{BindOrder, SumcheckProver, SumcheckSpec, Term};
 
 /// Deterministic xorshift RNG (bit-identical across runs and profiles).
 struct Rng(u64);
@@ -42,9 +42,11 @@ fn main() {
         num_vars: m,
         dense: vec![d0, d1, d2],
         public: vec![Box::new(EqFactor::new(tau.clone()))],
-        terms: vec![
-            Term { coeff: Gf128(1), dense: vec![0, 1, 2], public: vec![0] },
-        ],
+        terms: vec![Term {
+            coeff: Gf128(1),
+            dense: vec![0, 1, 2],
+            public: vec![0],
+        }],
         claim,
     };
     let (prover, order, bits) = match mode.as_str() {

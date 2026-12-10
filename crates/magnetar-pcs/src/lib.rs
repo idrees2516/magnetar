@@ -68,11 +68,11 @@ pub mod ring;
 pub mod ring_split;
 
 pub use code::{CodeParams, Codeword};
+pub use deep::{deep_ladder, DeepParams, Grind};
 pub use eval::{
     commit_table, prove_eval, verify_eval, LevelOpen, PathQuery, PcsParams, PcsProfile, PcsProof,
     PcsStatement,
 };
-pub use deep::{deep_ladder, DeepParams, Grind};
 pub use ring::{prove_ring_switch, verify_ring_switch, RingProof};
 pub use ring_split::{
     prove_ring_switch_split, verify_ring_switch_split, SplitGeometry, SplitRingProof,

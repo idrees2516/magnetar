@@ -341,13 +341,8 @@ pub fn prove_ring_switch(
         let t1 = std::time::Instant::now();
         sc_ns += t0.elapsed().as_nanos();
         let r = if let Some(ch) = chain.as_mut() {
-            let (answers, dmsg, r, _zetas, nonce) = ch.round(
-                t,
-                &cw.values,
-                deep.samples,
-                deep.fold_grind,
-                "ring",
-            );
+            let (answers, dmsg, r, _zetas, nonce) =
+                ch.round(t, &cw.values, deep.samples, deep.fold_grind, "ring");
             deep_proof.rounds.push(vec![dmsg]);
             deep_proof.answers.push(vec![answers]);
             deep_proof.nonces.push(nonce);
@@ -837,8 +832,9 @@ mod tests {
         }
         let (main_cw, main_tree, stmt) = crate::eval::commit_table(&params, &packed);
         let mut t = Transcript::new("ring", &[b"t"]);
-        let proof =
-            prove_ring_switch(&params, &main_cw, &main_tree, &packed, &r_a, &r_b, y, &mut t);
+        let proof = prove_ring_switch(
+            &params, &main_cw, &main_tree, &packed, &r_a, &r_b, y, &mut t,
+        );
         // A lied DEEP answer must fail the final check.
         let mut p = proof.clone();
         p.deep.as_mut().unwrap().answers[0][0][1] += Gf128(1);

@@ -24,7 +24,10 @@ the flag derivations, the ECALL output binding) and tree-IVC with shared
 commitments. The prover stack runs on the parallelism rulebook
 ([`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) R1–R10: rayon kernels for
 the sum-check, Merkle, encode, the join router, and the tree-IVC
-segments) and the tree-IVC layer has a **streaming, parallel prover**
+segments; the 0.18.0 zisk pass added the order-free chunked kernels for
+the twists, the witness fill, and the grind —
+[`docs/ZISK.md`](docs/ZISK.md)) and the tree-IVC layer has a
+**streaming, parallel prover**
 (checkpointed trace replay, bounded-memory segments, byte-identical
 proofs — `magnetar-ivc::streaming`). See [`docs/STATUS.md`](docs/STATUS.md)
 for the honest implemented/not-implemented accounting (the top remaining

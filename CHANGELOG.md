@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.18.0 — the zisk parallel-study pass: order-free chunked kernels for the twists, the witness fill, and the grind
+
+The zisk zkVM (Polygon Hermez) audit — the full transplant map is
+[`docs/ZISK.md`](docs/ZISK.md) — produced the 0.18.0 pass: every
+remaining serial kernel the 1-thread vs 2-thread phase profile
+exposed now runs as an **order-free chunked reduction**, byte-identical
+at every thread count:
+
+* **The address-sharded two-pass scan** for the memory-checking
+  twists (`magnetar-memory/linear.rs`, zisk's address-sharded memory
+  counters, adapted to the sum-check setting): pass A tallies each
+  chunk's per-key insert totals in parallel, the base scan turns them
+  into per-chunk accumulator bases, and pass B replays each chunk with
+  the original in-order semantics. The k-rounds' per-cycle loop, the
+  j-rounds' pair loop, the Ψ and bus-Φ rounds, the one-hot per-round
+  scan, the `LTW` suffix sums, the `D_o` dots, and `inc_final` all
+  chunk-reduce (GF(2^128) adds are XOR — the reductions are
+  order-free). Measured at 2^12: `port-k-rounds` 1.28×,
+  `tw-port-read` 1.22×.
+* **The parallel witness fill** (`magnetar-zkvm/protocol.rs`, zisk's
+  disjoint-ownership witness fill): every SIMD instance owns a
+  disjoint `w128`-word block, workers keep a private row scratch, and
+  the direct-segment extraction splits on the same boundaries.
+  Measured: `1-execute+witness` 1.32×.
+* **The batched block scan for the PoW grind** (`magnetar-hash`): the
+  least-nonce search runs as min-of-block-minima over nonce batches —
+  provably the sequential result (later batches hold strictly larger
+  nonces), 1.50× at 12-bit thresholds.
+* **The byte-identity harness** — `parallel_dispatch_byte_identity`
+  (twist, n = 12, 1 vs 4 threads), `chunked_cum_matches_sequential`,
+  and `parallel_grind_byte_identical` (0–13 bits); the first caught a
+  real strict-prefix base-ordering bug before it landed.
+* **Measured and reverted**: the discharge word-fold's intra-group
+  split — the pass is memory-bandwidth-bound (2.6M random reads into
+  the 42 MB packed table), so the nested dispatch was pure overhead.
+
+The verifier is unchanged (all messages byte-identical); the tamper
+suite passes untouched. The honest end-to-end on the 2-vCPU
+development container is noise-bound (interleaved A/B: 11,438 vs
+11,173 cycles/s medians — indistinguishable): the host's serial
+floor is not the remaining gap; the algorithmic levers zisk measured
+(FROPS −47% area, dual-mem 11 cells/read, the cheap aggregation tree)
+are queued in [`docs/ZISK.md`](docs/ZISK.md) Part 3.
+
 ## 0.17.0 — the Hotwire release: the batched mirror one-hot check replaces Δ* + sum-to-one
 
 The one-hot layer of `magnetar-memory` — the Frobenius-refined Δ\*

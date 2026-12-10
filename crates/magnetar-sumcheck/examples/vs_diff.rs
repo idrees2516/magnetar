@@ -3,7 +3,7 @@
 
 use magnetar_field::{Gf128, ONE};
 use magnetar_sumcheck::public::EqFactor;
-use magnetar_sumcheck::{BindOrder, SumcheckSpec, SumcheckProver, Term};
+use magnetar_sumcheck::{BindOrder, SumcheckProver, SumcheckSpec, Term};
 
 struct Rng(u64);
 impl Rng {
@@ -43,8 +43,16 @@ fn main() {
         dense: vec![az, bz, cz],
         public: vec![Box::new(EqFactor::new(tau))],
         terms: vec![
-            Term { coeff: ONE, dense: vec![0, 1], public: vec![0] },
-            Term { coeff: ONE, dense: vec![2], public: vec![0] },
+            Term {
+                coeff: ONE,
+                dense: vec![0, 1],
+                public: vec![0],
+            },
+            Term {
+                coeff: ONE,
+                dense: vec![2],
+                public: vec![0],
+            },
         ],
         claim,
     };

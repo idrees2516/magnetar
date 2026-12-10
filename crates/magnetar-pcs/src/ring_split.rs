@@ -55,8 +55,8 @@
 //! is inside a transcript-bound root layer before the queries are
 //! drawn.
 
-use crate::deep::{DeepLayerProof, DeepPair, DeepPairVerify};
 use crate::code::{CodeParams, Codeword};
+use crate::deep::{DeepLayerProof, DeepPair, DeepPairVerify};
 use magnetar_field::{eq_coefficients, mul, phi_c, Gf128, ZERO};
 use magnetar_hash::{leaf_digest_of_pair, leaf_digest_of_raw, MerkleTree, Transcript, DIGEST};
 use magnetar_sumcheck::{
@@ -336,7 +336,10 @@ fn fold_values_in_place_par(v: &mut Vec<Gf128>, r: Gf128) {
     for c in 1..n_chunks {
         let src_lo = c * CHUNK;
         let dst_lo = c * OUT;
-        debug_assert!(dst_lo + OUT <= src_lo, "compaction destinations must sit below sources");
+        debug_assert!(
+            dst_lo + OUT <= src_lo,
+            "compaction destinations must sit below sources"
+        );
         v.copy_within(src_lo..src_lo + OUT, dst_lo);
     }
     v.truncate(n);
@@ -1011,13 +1014,7 @@ pub fn verify_ring_switch_split(
             if dp.bind_answers.len() != 2 {
                 return Err("split ring: deep bind chain count mismatch");
             }
-            if !dpv.bind(
-                t,
-                &dp.bind_answers,
-                dp.bind_nonce,
-                deep.bind_grind,
-                "ring",
-            ) {
+            if !dpv.bind(t, &dp.bind_answers, dp.bind_nonce, deep.bind_grind, "ring") {
                 return Err("split ring: deep bind nonce invalid");
             }
         }
@@ -1032,7 +1029,10 @@ pub fn verify_ring_switch_split(
         }
         t.absorb_bytes("ring-eval", &buf);
         let r = if let (Some(dpv), Some(dp)) = (dpv.as_mut(), proof.deep.as_ref()) {
-            let answers = dp.answers.get(i).ok_or("split ring: deep answers missing")?;
+            let answers = dp
+                .answers
+                .get(i)
+                .ok_or("split ring: deep answers missing")?;
             let msgs_v = dp
                 .rounds
                 .get(i)
@@ -1275,37 +1275,27 @@ mod tests {
         let mut p = proof.clone();
         p.terminal_claim += Gf128(1);
         let mut tv = Transcript::new("split-ring", &[b"t"]);
-        assert!(
-            verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
-        );
+        assert!(verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered anchor pair (phi_c mismatch).
         let mut p = proof.clone();
         p.anchors[0].pair.1 += Gf128(1);
         let mut tv = Transcript::new("split-ring", &[b"t"]);
-        assert!(
-            verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
-        );
+        assert!(verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered anchor position (not the drawn one).
         let mut p = proof.clone();
         p.anchors[0].x ^= 1;
         let mut tv = Transcript::new("split-ring", &[b"t"]);
-        assert!(
-            verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
-        );
+        assert!(verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered query value (fold relation).
         let mut p = proof.clone();
         p.queries[0].levels[0].a.value.0 += Gf128(1);
         let mut tv = Transcript::new("split-ring", &[b"t"]);
-        assert!(
-            verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
-        );
+        assert!(verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered level root.
         let mut p = proof.clone();
         p.level_roots[0] = [7u8; DIGEST];
         let mut tv = Transcript::new("split-ring", &[b"t"]);
-        assert!(
-            verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err()
-        );
+        assert!(verify_ring_switch_split(params, *geo, &r_a, &r_b, y, &p, &mut tv).is_err());
         // The DEEP-layer tamper classes (when the layer is on).
         if let Some(dp) = proof.deep.as_ref() {
             if !dp.answers.is_empty() {

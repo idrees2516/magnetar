@@ -1058,4 +1058,108 @@ mod tests {
         }
         let _ = 0;
     }
+
+    /// The parallel-dispatch byte-identity: the same random instance,
+    /// proven once in a one-thread rayon pool (the sequential kernels)
+    /// and once in a many-thread pool (the two-pass address-sharded
+    /// scan, the chunked prefix scans, the chunk-reduced round
+    /// messages), must emit identical round messages and identical
+    /// transcript states. The cycle count sits above the dispatch
+    /// threshold so the parallel paths actually fire.
+    #[test]
+    fn parallel_dispatch_byte_identity() {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let (a, d, ell, n) = (6usize, 2usize, 4usize, 12usize);
+        let ad = a / d;
+        let cycles = 1usize << n;
+        let cells = 1usize << a;
+        let bits = 1usize << ell;
+        let mut wcomps = Vec::new();
+        for _ in 0..d {
+            let mut b = vec![false; (1usize << ad) * cycles];
+            for j in 0..cycles {
+                b[rng.random_range(0..(1usize << ad)) + j * (1usize << ad)] = true;
+            }
+            wcomps.push(AddressComponent::from_bits(ad, n, &b));
+        }
+        let inc: Vec<Gf128> = (0..bits * cycles)
+            .map(|_| Gf128(rng.random::<bool>() as u128))
+            .collect();
+        let m0: Vec<Gf128> = (0..cells * bits)
+            .map(|_| Gf128(rng.random::<bool>() as u128))
+            .collect();
+        let r_val: Vec<Gf128> = (0..ell).map(|_| Gf128(rng.random::<u128>())).collect();
+        let r_cycle: Vec<Gf128> = (0..n).map(|_| Gf128(rng.random::<u128>())).collect();
+        let mk_inst = || TwistInstance {
+            a,
+            ell,
+            n,
+            p: 1,
+            m0: m0.clone(),
+            rv_claims: vec![],
+            wv_claim: ZERO,
+            r_val: r_val.clone(),
+            r_cycle: r_cycle.clone(),
+        };
+        let shared =
+            crate::linear::TwistShared::new(&mk_inst(), crate::linear::addr_bits(&wcomps), &inc);
+        // The honest claims, computed by ONE linear scan with a per-(key,
+        // o) running accumulator: the strict claim sees the writes
+        // strictly before each cycle, the inclusive claim up to and
+        // including it.
+        let eq_val = magnetar_field::EqBits::build(&r_val).values;
+        let eq_cyc = magnetar_field::EqBits::build(&r_cycle).values;
+        let w_addr = crate::linear::addr_bits(&wcomps);
+        let mut acc = vec![ZERO; cells * bits];
+        let mut claims = [ZERO, ZERO]; // [strict, inclusive]
+        for u in 0..cycles {
+            let k = w_addr[u];
+            for o in 0..bits {
+                let v = m0[k | (o << a)] + acc[k + o * cells];
+                claims[0] += mul(mul(eq_val[o], eq_cyc[u]), v);
+            }
+            for o in 0..bits {
+                acc[k + o * cells] += inc[o | (u << ell)];
+            }
+            for o in 0..bits {
+                let v = m0[k | (o << a)] + acc[k + o * cells];
+                claims[1] += mul(mul(eq_val[o], eq_cyc[u]), v);
+            }
+        }
+        for &(inclusive, &claim) in &[(false, &claims[0]), (true, &claims[1])] {
+            let run_once = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                pool.install(|| {
+                    let mut tr = Transcript::new("lin-x", &[b"par"]);
+                    let out = crate::linear::prove_port_linear(
+                        &mk_inst(),
+                        &shared,
+                        &wcomps,
+                        claim,
+                        inclusive,
+                        "port",
+                        &mut tr,
+                    );
+                    (out, tr.state_digest())
+                })
+            };
+            let (seq, seq_dig) = run_once(1);
+            let (par, par_dig) = run_once(4);
+            assert_eq!(
+                seq.rounds, par.rounds,
+                "round messages must be thread-count independent (inclusive={inclusive})"
+            );
+            assert_eq!(seq.r_joint, par.r_joint);
+            assert_eq!(seq.ra_claim, par.ra_claim);
+            assert_eq!(seq.val_claim, par.val_claim);
+            assert_eq!(
+                seq_dig, par_dig,
+                "transcripts must be byte-identical (inclusive={inclusive})"
+            );
+        }
+    }
 }

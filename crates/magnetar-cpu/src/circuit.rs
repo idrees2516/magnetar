@@ -517,11 +517,19 @@ pub fn witness_row_bits(rec: &CycleRecord, row: &RomRow, public_x: &[Gf128], out
     set(out, f + WITNESS_LAYOUT::F_LD_WORD, rec.ld_word);
     // The store offset bits.
     for k in 0..3 {
-        set(out, WITNESS_LAYOUT::OFF + k, (rec.byte_offset >> k) & 1 == 1);
+        set(
+            out,
+            WITNESS_LAYOUT::OFF + k,
+            (rec.byte_offset >> k) & 1 == 1,
+        );
     }
     // The RAM word address and the micro-PC.
     for k in 0..8 {
-        set(out, WITNESS_LAYOUT::RAM_ADDR + k, (rec.ram_addr >> k) & 1 == 1);
+        set(
+            out,
+            WITNESS_LAYOUT::RAM_ADDR + k,
+            (rec.ram_addr >> k) & 1 == 1,
+        );
         set(out, WITNESS_LAYOUT::PC + k, (rec.micro_pc >> k) & 1 == 1);
     }
     // The instruction bus.
@@ -647,7 +655,11 @@ fn put_bus_bits(out: &mut [u64], off: usize, row: &RomRow) {
     }
     let rd6 = if row.rd == 0 { 32 } else { row.rd };
     for i in 0..WITNESS_LAYOUT::IDX_BITS {
-        set(out, off + WITNESS_LAYOUT::BUS_RD + i, ((rd6 as u64) >> i) & 1 == 1);
+        set(
+            out,
+            off + WITNESS_LAYOUT::BUS_RD + i,
+            ((rd6 as u64) >> i) & 1 == 1,
+        );
         set(
             out,
             off + WITNESS_LAYOUT::BUS_RS1 + i,
@@ -667,7 +679,11 @@ fn put_bus_bits(out: &mut [u64], off: usize, row: &RomRow) {
         );
     }
     for i in 0..WITNESS_LAYOUT::IMM_BITS {
-        set(out, off + WITNESS_LAYOUT::BUS_IMM + i, (row.imm >> i) & 1 == 1);
+        set(
+            out,
+            off + WITNESS_LAYOUT::BUS_IMM + i,
+            (row.imm >> i) & 1 == 1,
+        );
     }
 }
 
@@ -1443,71 +1459,75 @@ pub fn check_row(spec: &CircuitSpec, z: &[Gf128]) -> Result<(), &'static str> {
 
 #[cfg(test)]
 mod tests {
-/// The bit-packed witness row must agree with the Vec<Gf128> form's
-/// low bits at EVERY column (the packed witness reads exactly those).
-#[test]
-fn witness_row_bits_matches_vec_form() {
-    // Deterministic pseudo-records across representative shapes.
-    for seed in 0u64..64 {
-        let mut s = seed.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(0x1234_5678);
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        let rec = CycleRecord {
-            micro_pc: (next() % 4096) as usize,
-            rs1_val: next(),
-            rs2_val: next(),
-            rd_val: next(),
-            rd_old: next(),
-            we: next() & 1 == 1,
-            rd: (next() % 32) as usize,
-            ram_addr: (next() % 256) as usize,
-            ram_word: next(),
-            ram_old: next(),
-            ram_new: next(),
-            byte_offset: (next() % 8) as u8,
-            store_width: (next() % 4) as u8,
-            store_src: next(),
-            branch_taken: next() & 1 == 1,
-            next_pc: (next() % 4096) as usize,
-            alu_a: next(),
-            alu_b: next(),
-            alu_out: next(),
-            shift_out: next(),
-            is_arith: next() & 1 == 1,
-            is_logic: next() & 1 == 1,
-            is_sub_op: next() & 1 == 1,
-            is_shift: next() & 1 == 1,
-            is_load: next() & 1 == 1,
-            is_store: next() & 1 == 1,
-            ld_byte: next() & 1 == 1,
-            ld_half: next() & 1 == 1,
-            ld_word: next() & 1 == 1,
-            halted_latch: next() & 1 == 1,
-        };
-        let row = RomRow {
-            kind: crate::expand::VirtualKind::Alu,
-            raw: (next() as u32) & 0x00ff_ffff,
-            imm: next(),
-            rd: (next() % 32) as usize,
-            rs1: (next() % 32) as usize,
-            rs2: (next() % 32) as usize,
-            funct3: (next() % 8) as u32,
-        };
-        let public_x: Vec<Gf128> = (0..4).map(|i| Gf128(next().wrapping_mul(1 + i).into())).collect();
-        let z = witness_row(&rec, &row, &public_x);
-        let mut bits = vec![0u64; WITNESS_LAYOUT::M.div_ceil(64)];
-        witness_row_bits(&rec, &row, &public_x, &mut bits);
-        for col in 0..WITNESS_LAYOUT::M {
-            let vec_bit = z[col].0 & 1 == 1;
-            let bits_bit = bits[col >> 6] >> (col & 63) & 1 == 1;
-            assert_eq!(vec_bit, bits_bit, "seed {seed} column {col}");
+    /// The bit-packed witness row must agree with the Vec<Gf128> form's
+    /// low bits at EVERY column (the packed witness reads exactly those).
+    #[test]
+    fn witness_row_bits_matches_vec_form() {
+        // Deterministic pseudo-records across representative shapes.
+        for seed in 0u64..64 {
+            let mut s = seed
+                .wrapping_mul(0x9E3779B97F4A7C15)
+                .wrapping_add(0x1234_5678);
+            let mut next = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let rec = CycleRecord {
+                micro_pc: (next() % 4096) as usize,
+                rs1_val: next(),
+                rs2_val: next(),
+                rd_val: next(),
+                rd_old: next(),
+                we: next() & 1 == 1,
+                rd: (next() % 32) as usize,
+                ram_addr: (next() % 256) as usize,
+                ram_word: next(),
+                ram_old: next(),
+                ram_new: next(),
+                byte_offset: (next() % 8) as u8,
+                store_width: (next() % 4) as u8,
+                store_src: next(),
+                branch_taken: next() & 1 == 1,
+                next_pc: (next() % 4096) as usize,
+                alu_a: next(),
+                alu_b: next(),
+                alu_out: next(),
+                shift_out: next(),
+                is_arith: next() & 1 == 1,
+                is_logic: next() & 1 == 1,
+                is_sub_op: next() & 1 == 1,
+                is_shift: next() & 1 == 1,
+                is_load: next() & 1 == 1,
+                is_store: next() & 1 == 1,
+                ld_byte: next() & 1 == 1,
+                ld_half: next() & 1 == 1,
+                ld_word: next() & 1 == 1,
+                halted_latch: next() & 1 == 1,
+            };
+            let row = RomRow {
+                kind: crate::expand::VirtualKind::Alu,
+                raw: (next() as u32) & 0x00ff_ffff,
+                imm: next(),
+                rd: (next() % 32) as usize,
+                rs1: (next() % 32) as usize,
+                rs2: (next() % 32) as usize,
+                funct3: (next() % 8) as u32,
+            };
+            let public_x: Vec<Gf128> = (0..4)
+                .map(|i| Gf128(next().wrapping_mul(1 + i).into()))
+                .collect();
+            let z = witness_row(&rec, &row, &public_x);
+            let mut bits = vec![0u64; WITNESS_LAYOUT::M.div_ceil(64)];
+            witness_row_bits(&rec, &row, &public_x, &mut bits);
+            for col in 0..WITNESS_LAYOUT::M {
+                let vec_bit = z[col].0 & 1 == 1;
+                let bits_bit = bits[col >> 6] >> (col & 63) & 1 == 1;
+                assert_eq!(vec_bit, bits_bit, "seed {seed} column {col}");
+            }
         }
     }
-}
 
     use super::*;
 

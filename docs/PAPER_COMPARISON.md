@@ -3,10 +3,11 @@
 This note is the honest, reproducible accounting of where this
 implementation stands against the paper's reported performance
 (*Magnetar: High-speed post-quantum RV64 zkVM from standard hashes*,
-eprint 2026-2423, §6 Table 6), after the 0.17.0 pass (the Hotwire
-batched mirror one-hot check replacing Δ\* + sum-to-one — see
-[`BENCHMARKS.md`](BENCHMARKS.md)'s 0.17.0 section and
-[`HOTWIRE.md`](HOTWIRE.md) for the change list).
+eprint 2026-2423, §6 Table 6), after the 0.18.0 pass (the zisk
+parallel-study pass — order-free chunked kernels for the twists, the
+witness fill, and the grind; the full zisk technique audit and the
+queued algorithmic levers are in [`ZISK.md`](ZISK.md), the measured
+A/B in [`BENCHMARKS.md`](BENCHMARKS.md)'s 0.18.0 section).
 
 Everything below was measured on this repository's binaries, on this
 session's host; every row in the "this implementation" columns was

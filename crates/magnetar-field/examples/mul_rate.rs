@@ -6,8 +6,12 @@ use std::time::Instant;
 
 fn main() {
     let n = 1_000_000usize;
-    let a: Vec<Gf128> = (0..n).map(|i| Gf128(0x1234_5678_9abc_def0 + i as u128)).collect();
-    let b: Vec<Gf128> = (0..n).map(|i| Gf128(0x0f0f_0f0f_0f0f_0f0f ^ i as u128)).collect();
+    let a: Vec<Gf128> = (0..n)
+        .map(|i| Gf128(0x1234_5678_9abc_def0 + i as u128))
+        .collect();
+    let b: Vec<Gf128> = (0..n)
+        .map(|i| Gf128(0x0f0f_0f0f_0f0f_0f0f ^ i as u128))
+        .collect();
     // Warm.
     let mut acc = Gf128(0);
     for i in 0..1000 {

@@ -62,8 +62,6 @@ fn main() {
             Ok(()) => "OK".to_string(),
             Err(e) => format!("FAIL: {e}"),
         };
-        println!(
-            "T=2^{log2_t:<3} prove={prove_ms:8.1}ms verify={verify_ms:6.1}ms {verdict}"
-        );
+        println!("T=2^{log2_t:<3} prove={prove_ms:8.1}ms verify={verify_ms:6.1}ms {verdict}");
     }
 }

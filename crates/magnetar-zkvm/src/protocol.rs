@@ -47,6 +47,7 @@ use magnetar_spartan::{
     prove_virtual_spartan, verify_virtual_spartan, DualRelation, SegmentClaim, SegmentLayout,
     SegmentSpec, VirtualSpartanProof,
 };
+use rayon::prelude::*;
 
 /// The shift-amount routing width (test-scale default; the production
 /// envelope uses 6 for the full 64-amount space).
@@ -495,25 +496,32 @@ fn build_witness(
     // columns per instance). Instance u packs its cpi cycles through the
     // geometry's column map — the per-cycle z is assembled per cycle and
     // scattered into the instance's batched segment blocks.
+    //
+    // The zisk parallel-witness-fill pass: every instance owns a
+    // DISJOINT `w128`-word block of `w_packed`, so the u-loop
+    // chunk-reduces across the workers, each with its own reusable
+    // `z_bits` row scratch (`witness_row_bits` clears it first) —
+    // bit-identical packing at any thread count.
     let w128 = geo.w128;
     debug_assert_eq!(w128, geo.w_cols / 128);
     let mut w_packed = vec![0u128; q * w128];
     {
-        // The bit-packed row form: no per-cycle allocation, no
-        // 16-byte-per-column zeroing (the row is mostly zero — the Vec
-        // form moved ~64 KiB per cycle through the allocator).
-        let mut z_bits = vec![0u64; magnetar_cpu::circuit::WITNESS_LAYOUT::M.div_ceil(64)];
-        for u in 0..q {
+        let n_words_per_row = magnetar_cpu::circuit::WITNESS_LAYOUT::M.div_ceil(64);
+        let w_cols64 = WITNESS_LAYOUT::W_COLS.div_ceil(64);
+        let rows_ref = rows;
+        let scatter_instance = |words: &mut [u128],
+                                z_bits: &mut [u64],
+                                records: &[magnetar_cpu::interp::CycleRecord],
+                                u: usize| {
             for delta in 0..cpi {
                 let cycle = u * cpi + delta;
-                let Some(rec) = trace.records.get(cycle) else {
+                let Some(rec) = records.get(cycle) else {
                     continue;
                 };
-                let row = &rows[rec.micro_pc % rows.len()].row;
-                witness_row_bits(rec, row, &public_x, &mut z_bits);
-                let base = u * w128;
+                let row = &rows_ref[rec.micro_pc % rows_ref.len()].row;
+                witness_row_bits(rec, row, &public_x, z_bits);
                 // Only the W-half's words can be set; skip zero words.
-                for wcol in 0..(WITNESS_LAYOUT::W_COLS.div_ceil(64)) {
+                for wcol in 0..w_cols64 {
                     let word = z_bits[wcol];
                     if word == 0 {
                         continue;
@@ -523,9 +531,32 @@ fn build_witness(
                         let b = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let c = geo.map_col((wcol << 6) + b, delta);
-                        w_packed[base + (c >> 7)] |= 1u128 << (c & 127);
+                        words[c >> 7] |= 1u128 << (c & 127);
                     }
                 }
+            }
+        };
+        if q >= 64 {
+            w_packed
+                .par_chunks_mut(w128)
+                .enumerate()
+                .for_each(|(u, words)| {
+                    let mut z_bits = vec![0u64; n_words_per_row];
+                    scatter_instance(words, &mut z_bits, &trace.records, u);
+                });
+        } else {
+            // The bit-packed row form: no per-cycle allocation, no
+            // 16-byte-per-column zeroing (the row is mostly zero — the Vec
+            // form moved ~64 KiB per cycle through the allocator).
+            let mut z_bits = vec![0u64; n_words_per_row];
+            for u in 0..q {
+                let base = u * w128;
+                scatter_instance(
+                    &mut w_packed[base..base + w128],
+                    &mut z_bits,
+                    &trace.records,
+                    u,
+                );
             }
         }
     }
@@ -548,17 +579,36 @@ fn build_witness(
         debug_assert_eq!(off % cpi, 0);
         let per_cycle_off = off / cpi;
         let mut bits = vec![false; blen * q];
-        for u in 0..q {
-            for delta in 0..cpi {
-                let cycle = u * cpi + delta;
-                if cycle >= trace.records.len() {
-                    break;
+        // Each instance owns a disjoint `blen`-bit block (the parallel
+        // witness-fill pass: instance-disjoint writes).
+        if q >= 64 {
+            bits.par_chunks_mut(blen).enumerate().for_each(|(u, out)| {
+                for delta in 0..cpi {
+                    let cycle = u * cpi + delta;
+                    if cycle >= trace.records.len() {
+                        break;
+                    }
+                    for c in 0..*len {
+                        // The local index: `col·cpi + δ` (δ = the low bits).
+                        let col = geo.map_col(per_cycle_off + c, delta);
+                        out[c * cpi + delta] |=
+                            (w_packed[u * w128 + (col >> 7)] >> (col & 127)) & 1 == 1;
+                    }
                 }
-                for c in 0..*len {
-                    // The local index: `col·cpi + δ` (δ = the low bits).
-                    let col = geo.map_col(per_cycle_off + c, delta);
-                    bits[(c * cpi + delta) | (u << lv)] =
-                        (w_packed[u * w128 + (col >> 7)] >> (col & 127)) & 1 == 1;
+            });
+        } else {
+            for u in 0..q {
+                for delta in 0..cpi {
+                    let cycle = u * cpi + delta;
+                    if cycle >= trace.records.len() {
+                        break;
+                    }
+                    for c in 0..*len {
+                        // The local index: `col·cpi + δ` (δ = the low bits).
+                        let col = geo.map_col(per_cycle_off + c, delta);
+                        bits[(c * cpi + delta) | (u << lv)] =
+                            (w_packed[u * w128 + (col >> 7)] >> (col & 127)) & 1 == 1;
+                    }
                 }
             }
         }
