@@ -308,7 +308,7 @@ fn main() {
                 );
                 // Byte-identical proofs (the checkpoint pipeline is a pure
                 // memory-path change).
-                assert_eq!(seq.commitment_root, stream.commitment_root);
+                assert_eq!(seq.commitment_cap, stream.commitment_cap);
                 assert!(magnetar_ivc::verify_ivc(
                     &prog,
                     &[],

@@ -409,7 +409,7 @@ pub fn prove_ivc_streaming(
     // root's commitment is the **split ring's** per-segment trees
     // (`level_roots[0]`), built streaming inside the discharge — the
     // `O(2^n)` codeword/tree materialization is gone.
-    let (codeword, tree, cm_root) = if segments == 1 {
+    let (codeword, tree) = if segments == 1 {
         let _pt_enc = magnetar_zkvm::PhaseTimer::new("root-encode");
         let code_params = CodeParams::derive(n, pcs.k, &pcs.domain);
         let cw = magnetar_pcs::code::Codeword::encode(&code_params, &packed);
@@ -423,13 +423,24 @@ pub fn prove_ivc_streaming(
             magnetar_pcs::eval::fold_tree_width(cw.values.len()),
         );
         drop(_pt_mkl);
-        let root = tr.root();
-        (Some(cw), Some(tr), root)
+        (Some(cw), Some(tr))
     } else {
-        (None, None, [0u8; 32])
+        (None, None)
     };
     let stmt = PcsStatement {
-        root: cm_root,
+        // Single segment: the combined tree's real cap row. The
+        // multi-segment path never materializes the combined tree; the
+        // real binding is the split ring's root-layer root (a one-digest
+        // cap, filled after the discharge).
+        cap: match &tree {
+            Some(tr) => tr
+                .cap_row(magnetar_pcs::eval::cap_height(
+                    pcs.queries,
+                    tr.depth(),
+                ))
+                .to_vec(),
+            None => vec![[0u8; 32]],
+        },
         n,
         k: pcs.k,
         domain: pcs.domain.clone(),
@@ -457,7 +468,11 @@ pub fn prove_ivc_streaming(
     // ring's `ring-root-0` (absorbed inside the discharge, after the
     // hierarchical body's challenges — before any opening).
     if segments == 1 {
-        t.absorb_digest("cm-g", &stmt.root);
+        let mut cap_flat = Vec::with_capacity(stmt.cap.len() * 32);
+        for d in &stmt.cap {
+            cap_flat.extend_from_slice(d);
+        }
+        t.absorb_bytes("cm-g", &cap_flat);
     }
     let commitment = magnetar_zkvm::MosaicCommitment {
         packed,
@@ -502,15 +517,16 @@ pub fn prove_ivc_streaming(
         );
     }
 
-    // The split root's commitment root = the merged level-0 root.
-    let commitment_root = if segments == 1 {
-        commitment.stmt.root
+    // The split root's commitment = the merged level-0 root, as a
+    // one-digest cap (the root-layer tree caps at its root).
+    let commitment_cap = if segments == 1 {
+        commitment.stmt.cap.clone()
     } else {
-        mosaic
+        vec![mosaic
             .split_ring
             .as_ref()
             .expect("multi-segment roots carry the split ring")
-            .level_roots[0]
+            .level_roots[0]]
     };
     let stats = StreamingStats {
         wall_checkpoints,
@@ -535,7 +551,7 @@ pub fn prove_ivc_streaming(
         statements,
         inners,
         segment_digests: digests,
-        commitment_root,
+        commitment_cap,
         pcs_n: commitment.stmt.n,
         pcs_k: commitment.stmt.k,
         pcs_domain: commitment.stmt.domain.clone(),

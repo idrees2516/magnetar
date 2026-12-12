@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.19.0 — the MORPS study pass: the cap-not-root commitment (−26% proof bytes) + the Acc256 deferred-reduction kernels
+
+The MORPS (Minimal Overhead Recursive Proof System) audit — the full
+transplant map is [`docs/MORPS.md`](docs/MORPS.md) — produced the
+0.19.0 pass, two transplants in MORPS's own discipline (post-quantum
+everywhere, byte-identical where the protocol is unchanged):
+
+* **The cap-not-root commitment** (MORPS `pcs-interface` §2,
+  `optimal_cap_depth`): the commitment is the tree's interior **cap
+  row** — the `2^⌊log₂ queries⌋` subtree-root digests at that height —
+  not the root; every opening walks only to its subtree's root and
+  checks against the row's entry; no root is computed or absorbed
+  above the row. The proof bytes were 91% evaluation argument (the
+  correlated path walks, per-(query, level), no union dedup); the cap
+  deletes the top `h` levels of every walk in every tree of the fold
+  chain. **Measured: −26% proof bytes across the ladder** (380.6 →
+  278.5 KiB at 2^10 … 524.2 → 387.5 KiB at 2^13; the FastChunk eval
+  tail 62.8 → 43.3 KiB, the DeepWrap tail 27.3 → 17.8 KiB; the mosaic
+  term 487,024 → 347,056 B at 2^13). The wrapped artifact is +800 B
+  (the deep ring's in-artifact cap rows outweigh its short paths at
+  q = 14 — the per-consumer height dial is the queued follow-on).
+  Landed as `MerkleTree::{cap_row, open_capped, verify_batched_capped,
+  open_multi_capped, verify_multi_batched_capped}`, `PcsStatement::
+  {cap, level_caps}`, the ring switch's trees, the wrap's consistency
+  openings (both sides now land on the commitments' cap entries), and
+  the IVC/streaming paths (the multi-segment commitment is the split
+  ring's root-layer root as the degenerate one-digest cap). Soundness
+  shape unchanged: the rows are absorbed before the query draws, each
+  landing digest checked against its entry exactly as the root walk
+  did.
+* **The Acc256 deferred-reduction discipline** (MORPS
+  `sumcheck-kernels` §2): a sum of products never reduces per element —
+  the unreduced 256-bit carry-less halves XOR-accumulate and reduce
+  once per run (reduction is F₂-linear: bit-identical) — and the round
+  messages take the Karatsuba forms: degree 2 sends three pair
+  products (`y + z = K + x + w`), degree 3 the two-level form (eight
+  full multiplies per block instead of twelve, ten in-loop reductions
+  instead of three). `imp512/imp256::{msg2, msg3, dot_vv}`, the scalar
+  `magnetar_field::Acc256` with `par_dot_xor` and the DEEP layer's
+  dots, the engine's scalar fallbacks, and the discharge window's
+  half sums all took the discipline; the ring-switch DEEP rounds
+  measured −16% in a quiet phase window; the e2e medians on this
+  2-vCPU container moved ~1–3% (within the host's ±5% noise — the CLMUL
+  counts are down 25–33% everywhere the kernels run).
+* Verified: 243 tests green (including the capped open/multi-open
+  round-trip and tamper classes, and the streaming-equals-sequential
+  byte-identity at 1, 2, 4 segments); the proofs of the kernel-only
+  parts are byte-identical to 0.18.0's.
+
 ## 0.18.0 — the zisk parallel-study pass: order-free chunked kernels for the twists, the witness fill, and the grind
 
 The zisk zkVM (Polygon Hermez) audit — the full transplant map is

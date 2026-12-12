@@ -586,11 +586,18 @@ impl SumcheckProver {
     ) {
         let (a1, d1) = self.pair_of_idx(t, 0, base, block);
         let (a2, d2) = self.pair_of_idx(t, 1, base, block);
+        // Karatsuba pair form (after MORPS's round kernels): the middle
+        // coefficient `a1·d2 + d1·a2` is `K + x + w` with
+        // `K = (a1+d1)(a2+d2)` — three products instead of four, in
+        // every case the same field elements.
         let ca = mul(c0, a1);
         let cd1 = mul(c0, d1);
-        acc[0] += mul(ca, a2);
-        acc[1] += mul(ca, d2) + mul(cd1, a2);
-        acc[2] += mul(cd1, d2);
+        let x = mul(ca, a2);
+        let w = mul(cd1, d2);
+        let k = mul(ca + cd1, a2 + d2);
+        acc[0] += x;
+        acc[1] += k + x + w;
+        acc[2] += w;
     }
 
     /// One position's 3-factor generic expansion.
@@ -605,22 +612,30 @@ impl SumcheckProver {
         let (a1, d1) = self.pair_of_idx(t, 0, base, block);
         let (a2, d2) = self.pair_of_idx(t, 1, base, block);
         let (a3, d3) = self.pair_of_idx(t, 2, base, block);
-        // (a1 + X·d1)(a2 + X·d2)(a3 + X·d3)
+        // (a1 + X·d1)(a2 + X·d2)(a3 + X·d3), the two-level Karatsuba
+        // form (after MORPS's round kernels): level 1 sends three
+        // products (`x`, `w`, and the middle `s1 = y+z = K+x+w`), level 2
+        // five of the six outer products (`q1 = x·d3 + s1·a3` is
+        // `KA + x·a3 + s1·d3` with `KA = (x+s1)(a3+d3)`) — the same field
+        // elements as the eight-product expansion.
         let a1a2 = mul(a1, a2);
-        let a1d2 = mul(a1, d2);
-        let d1a2 = mul(d1, a2);
         let d1d2 = mul(d1, d2);
-        let s1 = a1d2 + d1a2;
+        let s1 = mul(a1 + d1, a2 + d2) + a1a2 + d1d2;
+        let xa3 = mul(a1a2, a3);
+        let s1d3 = mul(s1, d3);
+        let wa3 = mul(d1d2, a3);
+        let wd3 = mul(d1d2, d3);
+        let ka = mul(a1a2 + s1, a3 + d3);
         if c0 == ONE {
-            acc[0] += mul(a1a2, a3);
-            acc[1] += mul(a1a2, d3) + mul(s1, a3);
-            acc[2] += mul(s1, d3) + mul(d1d2, a3);
-            acc[3] += mul(d1d2, d3);
+            acc[0] += xa3;
+            acc[1] += ka + xa3 + s1d3;
+            acc[2] += s1d3 + wa3;
+            acc[3] += wd3;
         } else {
-            acc[0] += mul(c0, mul(a1a2, a3));
-            acc[1] += mul(c0, mul(a1a2, d3) + mul(s1, a3));
-            acc[2] += mul(c0, mul(s1, d3) + mul(d1d2, a3));
-            acc[3] += mul(c0, mul(d1d2, d3));
+            acc[0] += mul(c0, xa3);
+            acc[1] += mul(c0, ka + xa3 + s1d3);
+            acc[2] += mul(c0, s1d3 + wa3);
+            acc[3] += mul(c0, wd3);
         }
     }
 

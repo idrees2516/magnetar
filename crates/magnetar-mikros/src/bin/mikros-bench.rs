@@ -431,7 +431,7 @@ fn batch_proof_size(p: &BatchProof) -> usize {
 
 fn pcs_size(p: &PcsProof) -> usize {
     let mut total = p.rounds.iter().map(|r| r.len() * 16).sum::<usize>();
-    total += p.level_roots.len() * 32;
+    total += p.level_caps.iter().map(|c| c.len()).sum::<usize>() * 32;
     total += 16; // terminal_claim
     for q in &p.queries {
         for lvl in &q.levels {

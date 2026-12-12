@@ -108,7 +108,9 @@ pub struct IvcProof {
     /// The per-segment transcript digests (bound into the root).
     pub segment_digests: Vec<[u8; 32]>,
     /// The shared commitment.
-    pub commitment_root: [u8; 32],
+    /// The commitment's cap row (single-segment) or the split ring's
+    /// root-layer root as a one-digest cap (multi-segment).
+    pub commitment_cap: Vec<[u8; 32]>,
     pub pcs_n: usize,
     pub pcs_k: usize,
     pub pcs_domain: String,
@@ -318,7 +320,11 @@ pub fn prove_ivc(
     // The multi-segment root binds its commitment through the split
     // ring's `ring-root-0` (inside the discharge).
     if segments == 1 {
-        t.absorb_digest("cm-g", &commitment.stmt.root);
+        let mut cap_flat = Vec::with_capacity(commitment.stmt.cap.len() * 32);
+        for d in &commitment.stmt.cap {
+            cap_flat.extend_from_slice(d);
+        }
+        t.absorb_bytes("cm-g", &cap_flat);
     }
     let mosaic = prove_mosaic_hier(
         pcs,
@@ -330,20 +336,23 @@ pub fn prove_ivc(
         None,
         &mut t,
     );
-    let commitment_root = if segments == 1 {
-        commitment.stmt.root
+    let commitment_cap = if segments == 1 {
+        commitment.stmt.cap.clone()
     } else {
-        mosaic
+        // The split path's commitment is the split ring's root-layer
+        // root — a one-digest cap (the cap degenerates to the root for
+        // the small root-layer tree).
+        vec![mosaic
             .split_ring
             .as_ref()
             .expect("multi-segment roots carry the split ring")
-            .level_roots[0]
+            .level_roots[0]]
     };
     IvcProof {
         statements,
         inners,
         segment_digests: digests,
-        commitment_root,
+        commitment_cap,
         pcs_n: commitment.stmt.n,
         pcs_k: commitment.stmt.k,
         pcs_domain: commitment.stmt.domain,
@@ -442,7 +451,7 @@ pub fn verify_ivc(
     // ---- The shared discharge.
     let per = per_segment_layout(&pk);
     let cm_stmt = magnetar_pcs::PcsStatement {
-        root: proof.commitment_root,
+        cap: proof.commitment_cap.clone(),
         n: proof.pcs_n,
         k: proof.pcs_k,
         domain: proof.pcs_domain.clone(),
@@ -469,16 +478,20 @@ pub fn verify_ivc(
     // The multi-segment root bound its commitment through the split
     // ring's `ring-root-0` (no separate `cm-g` absorb).
     if segments == 1 {
-        t.absorb_digest("cm-g", &proof.commitment_root);
+        let mut cap_flat = Vec::with_capacity(proof.commitment_cap.len() * 32);
+        for d in &proof.commitment_cap {
+            cap_flat.extend_from_slice(d);
+        }
+        t.absorb_bytes("cm-g", &cap_flat);
     } else {
-        // Cross-check the proof's commitment root against the split
-        // ring's merged level-0 root.
+        // Cross-check the proof's commitment cap against the split
+        // ring's merged level-0 root (the degenerate one-digest cap).
         let split = proof
             .mosaic
             .split_ring
             .as_ref()
             .ok_or("ivc: multi-segment proofs carry the split ring")?;
-        if split.level_roots[0] != proof.commitment_root {
+        if split.level_roots[0] != proof.commitment_cap[0] {
             return Err("ivc: split commitment root mismatch");
         }
     }

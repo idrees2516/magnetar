@@ -427,8 +427,13 @@ impl<'a> LocalDischarge<'a> {
         let mut c1 = ZERO;
         let mut c2 = ZERO;
         for (item, q) in self.q.iter().enumerate() {
-            let mut a0 = ZERO;
-            let mut a1 = ZERO;
+            // The two half sums are dots against the future-τ table — the
+            // deferred-reduction accumulator (after MORPS's kernels): the
+            // unreduced products XOR-accumulate and reduce once per item
+            // per round (reduction is F₂-linear, so the fold is
+            // bit-identical to the per-entry reduced form).
+            let mut a0 = magnetar_field::Acc256::zero();
+            let mut a1 = magnetar_field::Acc256::zero();
             // The future-coordinate τ products, hoisted per item per round
             // (the many-multilinear-products discipline): one subset-product
             // table `ftp[s] = Π_{t ∈ s} τ_t` over the 2^coord future patterns
@@ -449,13 +454,13 @@ impl<'a> LocalDischarge<'a> {
                     continue;
                 }
                 // fw = the future τ-product over m's covered future coords.
-                let w = mul(val, ftp[m & fmask]);
                 if (m >> coord) & 1 == 1 {
-                    a1 += w;
+                    a1.mac(val, ftp[m & fmask]);
                 } else {
-                    a0 += w;
+                    a0.mac(val, ftp[m & fmask]);
                 }
             }
+            let (a0, a1) = (a0.get(), a1.get());
             // m(X) += α·C·((1+τ)+X)·(A0 + A1·X)
             let c = mul(self.alphas[item], self.c_eq[item]);
             let tau = self.tau_w[item][j];

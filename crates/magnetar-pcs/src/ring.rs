@@ -62,7 +62,7 @@ pub struct RingProof {
     /// The sum-check round messages (the packed-cube sum-check).
     pub rounds: Vec<Vec<Gf128>>,
     /// Merkle roots of fold levels `1..=n` (level 0 is the commitment).
-    pub level_roots: Vec<[u8; DIGEST]>,
+    pub level_caps: Vec<Vec<[u8; DIGEST]>>,
     /// `D_n(0)`: the level-n terminal at ε = 0.
     pub terminal_claim: Gf128,
     /// The correlated query walks.
@@ -379,7 +379,7 @@ pub fn prove_ring_switch(
     let terminal_claim = claims[0];
     t.absorb_field("ring-terminal", &[terminal_claim]);
     // ---- 4. The fold chain's trees (levels 1..=n; level 0 is the
-    //     commitment).
+    //     commitment — its cap row is the statement's).
     let _rt_trees = RTimer::new("ring-trees");
     let mut trees = Vec::with_capacity(n);
     for (i, _) in challenges.iter().enumerate() {
@@ -389,9 +389,19 @@ pub fn prove_ring_switch(
             crate::eval::fold_tree_width(values[i + 1].len()),
         ));
     }
-    let level_roots: Vec<[u8; DIGEST]> = trees.iter().map(|tr| tr.root()).collect();
-    for (i, root) in level_roots.iter().enumerate() {
-        t.absorb_digest(&format!("ring-root-{}", i + 1), root);
+    let level_caps: Vec<Vec<[u8; DIGEST]>> = trees
+        .iter()
+        .map(|tr| {
+            tr.cap_row(crate::eval::cap_height(params.queries, tr.depth()))
+                .to_vec()
+        })
+        .collect();
+    for (i, cap) in level_caps.iter().enumerate() {
+        let mut flat = Vec::with_capacity(cap.len() * DIGEST);
+        for d in cap {
+            flat.extend_from_slice(d);
+        }
+        t.absorb_bytes(&format!("ring-cap-{}", i + 1), &flat);
     }
     drop(_rt_trees);
     // Correlated queries (level 0 opens against the commitment's tree),
@@ -403,25 +413,38 @@ pub fn prove_ring_switch(
         0
     };
     let base_leaves = main_tree.n_leaves() as u64;
+    let main_h = crate::eval::cap_height(params.queries, main_tree.depth());
+    let chain_h: Vec<usize> = trees
+        .iter()
+        .map(|tr| crate::eval::cap_height(params.queries, tr.depth()))
+        .collect();
     let mut queries = Vec::with_capacity(params.queries);
     for qi in 0..params.queries {
         let pos = t.challenge_index(&format!("ring-query-{qi}"), base_leaves) as usize;
-        queries.push(build_query(main_tree, &trees, &values, pos));
+        queries.push(build_query(
+            main_tree,
+            &trees,
+            &values,
+            pos,
+            main_h,
+            &chain_h,
+        ));
     }
     // Tail.
     let tail_tree = trees.last().expect("n >= 1 for a real witness");
     let tail_vals = values.last().unwrap();
     let w_tail = tail_tree.width();
+    let h_tail = chain_h[n - 1];
     let tail: Vec<(Vec<Gf128>, Vec<[u8; DIGEST]>)> = (0..tail_vals.len() / w_tail)
         .map(|g| {
-            let (_, path) = tail_tree.open(g * w_tail);
+            let (_, path) = tail_tree.open_capped(g * w_tail, h_tail);
             (tail_vals[g * w_tail..g * w_tail + w_tail].to_vec(), path)
         })
         .collect();
     RingProof {
         partials,
         rounds,
-        level_roots,
+        level_caps,
         terminal_claim,
         queries,
         tail,
@@ -460,6 +483,8 @@ fn build_query(
     trees: &[MerkleTree],
     values: &[Vec<Gf128>],
     pos: usize,
+    main_h: usize,
+    chain_h: &[usize],
 ) -> PathQuery {
     let n = trees.len();
     let mut levels = Vec::with_capacity(n);
@@ -470,18 +495,19 @@ fn build_query(
         let next_idx = idx >> 1;
         // Level i's tree: the main commitment's for i = 0, the fold
         // chain's own (level i) for i ≥ 1; `values[i]` holds its codeword.
-        // c at level i+1 is always the chain's trees[i] (levels 1..=n).
-        let (tree_i, w_i) = if i == 0 {
-            (main_tree, main_tree.width())
+        // c at level i+1 is always the chain's trees[i] (levels 1..=n);
+        // each walk stops at its tree's cap entry.
+        let (tree_i, w_i, h_i) = if i == 0 {
+            (main_tree, main_tree.width(), main_h)
         } else {
-            (&trees[i - 1], trees[i - 1].width())
+            (&trees[i - 1], trees[i - 1].width(), chain_h[i - 1])
         };
         let tree_next = &trees[i];
         let w_next = tree_next.width();
         let g = a_idx / w_i;
         let g_next = next_idx / w_next;
-        let (_, a_path) = tree_i.open(a_idx);
-        let (_, c_path) = tree_next.open(next_idx);
+        let (_, a_path) = tree_i.open_capped(a_idx, h_i);
+        let (_, c_path) = tree_next.open_capped(next_idx, chain_h[i]);
         levels.push(LevelOpen {
             a: values[i][a_idx],
             b: values[i][b_idx],
@@ -514,7 +540,7 @@ pub fn verify_ring_switch(
     if proof.partials.len() != 128 {
         return Err("ring: partial count mismatch");
     }
-    if proof.rounds.len() != n || proof.level_roots.len() != n {
+    if proof.rounds.len() != n || proof.level_caps.len() != n {
         return Err("ring: proof shape mismatch");
     }
     if proof.queries.len() != params.queries {
@@ -606,11 +632,29 @@ pub fn verify_ring_switch(
     }
     verifier.finish(&[proof.terminal_claim])?;
     t.absorb_field("ring-terminal", &[proof.terminal_claim]);
-    // ---- 4. Level roots.
-    for (i, root) in proof.level_roots.iter().enumerate() {
-        t.absorb_digest(&format!("ring-root-{}", i + 1), root);
-    }
+    // ---- 4. Level caps (heights derived from public geometry).
     let leaves_at = |lvl: usize| -> u64 { 1u64 << (n - lvl + params.k) };
+    let level_h = |lvl: usize| -> usize {
+        let w = crate::eval::fold_tree_width(leaves_at(lvl) as usize);
+        let n_groups = ((leaves_at(lvl) as usize) / w).max(1);
+        let depth = if n_groups == 1 {
+            0
+        } else {
+            n_groups.trailing_zeros() as usize
+        };
+        crate::eval::cap_height(params.queries, depth)
+    };
+    for (i, cap) in proof.level_caps.iter().enumerate() {
+        let h = level_h(i + 1);
+        if cap.len() != 1usize << h {
+            return Err("ring: level cap row shape mismatch");
+        }
+        let mut flat = Vec::with_capacity(cap.len() * DIGEST);
+        for d in cap {
+            flat.extend_from_slice(d);
+        }
+        t.absorb_bytes(&format!("ring-cap-{}", i + 1), &flat);
+    }
     // ---- 4b. The query-grind mirror.
     if deep_on {
         if !t.verify_pow(
@@ -633,10 +677,10 @@ pub fn verify_ring_switch(
             let b_idx = idx | 1usize;
             let next_idx = idx >> 1;
             let dom_i = level_domain(&main_stmt.domain, i);
-            let expected_root = if i == 0 {
-                main_stmt.root
+            let expected_cap: &[[u8; DIGEST]] = if i == 0 {
+                &main_stmt.cap
             } else {
-                proof.level_roots[i - 1]
+                &proof.level_caps[i - 1]
             };
             let w_i = crate::eval::fold_tree_width(leaves_at(i) as usize);
             if lvl.a_vals.len() != w_i {
@@ -650,18 +694,16 @@ pub fn verify_ring_switch(
                 a_idx,
                 &lvl.a_vals,
             );
-            let ra = MerkleTree::verify_batched(
+            MerkleTree::verify_batched_capped(
                 &dom_i,
                 leaves_at(i) as usize,
                 w_i,
                 a_idx,
                 leaf,
                 &lvl.a_path,
+                expected_cap,
             )
             .map_err(|_| "ring: query path a invalid")?;
-            if ra != expected_root {
-                return Err("ring: query root a mismatch");
-            }
             if lvl.a_vals[a_idx % w_i] != lvl.a {
                 return Err("ring: leaf group does not contain a");
             }
@@ -683,18 +725,16 @@ pub fn verify_ring_switch(
                 next_idx,
                 &lvl.c_vals,
             );
-            let rc = MerkleTree::verify_batched(
+            let rc = MerkleTree::verify_batched_capped(
                 &dom_next,
                 leaves_at(i + 1) as usize,
                 w_next,
                 next_idx,
                 leaf,
                 &lvl.c_path,
+                &proof.level_caps[i],
             )
             .map_err(|_| "ring: query path c invalid")?;
-            if rc != proof.level_roots[i] {
-                return Err("ring: query root c mismatch");
-            }
             if lvl.c_vals[next_idx % w_next] != lvl.c {
                 return Err("ring: leaf group does not contain c");
             }
@@ -724,18 +764,16 @@ pub fn verify_ring_switch(
             g * w_tail,
             vals,
         );
-        let root = MerkleTree::verify_batched(
+        MerkleTree::verify_batched_capped(
             &tail_dom,
             1usize << params.k,
             w_tail,
             g * w_tail,
             leaf,
             path,
+            &proof.level_caps[n - 1],
         )
         .map_err(|_| "ring: tail path invalid")?;
-        if root != proof.level_roots[n - 1] {
-            return Err("ring: tail root mismatch");
-        }
     }
     if proof.tail[0].0[0] != proof.terminal_claim {
         return Err("ring: tail terminal entry mismatch");
@@ -915,7 +953,7 @@ mod tests {
         assert!(verify_ring_switch(&stmt, &params, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered level root.
         let mut p = proof.clone();
-        p.level_roots[0][0] ^= 0xFF;
+        p.level_caps[0][0][0] ^= 0xFF;
         let mut tv = Transcript::new("ring", &[b"t"]);
         assert!(verify_ring_switch(&stmt, &params, &r_a, &r_b, y, &p, &mut tv).is_err());
         // Tampered round message.

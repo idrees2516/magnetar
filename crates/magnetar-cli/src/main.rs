@@ -71,7 +71,7 @@ fn cmd_profiles() {
         let ring = |r: &magnetar_pcs::RingProof| -> usize {
             let mut n = r.rounds.iter().map(|m| m.len() * 16).sum::<usize>();
             n += r.partials.len() * 16;
-            n += r.level_roots.len() * 32;
+            n += r.level_caps.iter().map(|c| c.len()).sum::<usize>() * 32;
             for q in &r.queries {
                 n += q.levels.len() * 3 * (16 + 32);
             }
@@ -108,7 +108,7 @@ fn cmd_profiles() {
     let ring = |r: &magnetar_pcs::RingProof| -> usize {
         let mut n = r.rounds.iter().map(|m| m.len() * 16).sum::<usize>();
         n += r.partials.len() * 16;
-        n += r.level_roots.len() * 32;
+        n += r.level_caps.iter().map(|c| c.len()).sum::<usize>() * 32;
         for q in &r.queries {
             n += q.levels.len() * 3 * (16 + 32);
         }

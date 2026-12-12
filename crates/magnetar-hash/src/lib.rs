@@ -1043,10 +1043,353 @@ impl MerkleTree {
             .copied()
             .ok_or("multi: reconstruction did not reach the root")
     }
+
+    /// The tree's depth (edges from leaf to root).
+    pub fn depth(&self) -> usize {
+        self.levels.len() - 1
+    }
+
+    /// The **cap row** at `cap_height` — the interior level holding the
+    /// `2^cap_height` subtree-root digests (the cap-not-root commitment,
+    /// after MORPS's `pcs-interface`): the commitment is this row, no
+    /// root is ever computed above it, and every opening walks only to
+    /// its subtree's root (the row's entry), saving `cap_height` sibling
+    /// digests per query at a one-time `2^cap_height`-digest commitment.
+    pub fn cap_row(&self, cap_height: usize) -> &[[u8; DIGEST]] {
+        assert!(cap_height < self.levels.len(), "cap above the root");
+        let idx = self.levels.len() - 1 - cap_height;
+        &self.levels[idx]
+    }
+
+    /// Open the leaf covering VALUE `index`, truncated at its subtree
+    /// root: the sibling path stops `cap_height` levels below the root
+    /// (the walk ends at the cap row's entry for `index`'s subtree).
+    pub fn open_capped(
+        &self,
+        index: usize,
+        cap_height: usize,
+    ) -> ([u8; DIGEST], Vec<[u8; DIGEST]>) {
+        assert!(index < self.n_leaves, "open_capped index out of range");
+        let stop = self.levels.len() - 1 - cap_height;
+        let mut path = Vec::with_capacity(stop);
+        let mut idx = if self.width == 1 {
+            index
+        } else {
+            index / self.width
+        };
+        for level in &self.levels[..stop] {
+            let sib = idx ^ 1;
+            path.push(level[sib]);
+            idx >>= 1;
+        }
+        (
+            self.levels[0][if self.width == 1 {
+                index
+            } else {
+                index / self.width
+            }],
+            path,
+        )
+    }
+
+    /// Verify a batched-leaf opening **against a cap row**: the path
+    /// length must be `depth − log2(cap.len())`, the walk ends at the
+    /// opening's subtree root, and that digest must equal the row's
+    /// entry. Returns the subtree-root digest on success.
+    pub fn verify_batched_capped(
+        domain: &str,
+        n_values: usize,
+        width: usize,
+        value_index: usize,
+        leaf_digest: [u8; DIGEST],
+        path: &[[u8; DIGEST]],
+        cap: &[[u8; DIGEST]],
+    ) -> Result<[u8; DIGEST], &'static str> {
+        if !cap.len().is_power_of_two() || cap.is_empty() {
+            return Err("capped: bad cap row");
+        }
+        let cap_height = cap.len().trailing_zeros() as usize;
+        let n_groups = n_values / width;
+        if !n_groups.is_power_of_two() || n_groups == 0 {
+            return Err("capped: bad value count");
+        }
+        let full_depth = n_groups.trailing_zeros() as usize;
+        if cap_height > full_depth {
+            return Err("capped: cap above the root");
+        }
+        if 1usize << cap_height != cap.len() {
+            return Err("capped: cap row not a power of two");
+        }
+        let expect_depth = full_depth - cap_height;
+        if path.len() != expect_depth {
+            return Err("capped: path length mismatch");
+        }
+        let group = value_index / width;
+        let mut acc = leaf_digest;
+        let mut idx = group;
+        for (lvl, sib) in path.iter().enumerate() {
+            let node_pfx = NodeHashPrefix::new(domain, lvl as u64);
+            let node = if idx & 1 == 0 {
+                node_pfx.hash(&acc, sib)
+            } else {
+                node_pfx.hash(sib, &acc)
+            };
+            acc = node;
+            idx >>= 1;
+        }
+        // The landing position inside the cap row.
+        let branch = group >> expect_depth;
+        if cap[branch] != acc {
+            return Err("capped: subtree root mismatch");
+        }
+        Ok(acc)
+    }
+
+    /// Open several VALUE indices at once, the union copath **truncated
+    /// at the cap row**: siblings are collected only for the levels
+    /// below the subtree roots, so each query's walk ends at its cap
+    /// entry (the capped twin of [`Self::open_multi`]).
+    pub fn open_multi_capped(&self, value_indices: &[usize], cap_height: usize) -> MultiOpen {
+        assert!(!value_indices.is_empty(), "multi-open needs indices");
+        let mut groups: Vec<usize> = value_indices
+            .iter()
+            .map(|&i| {
+                assert!(i < self.n_leaves, "multi-open index out of range");
+                if self.width == 1 {
+                    i
+                } else {
+                    i / self.width
+                }
+            })
+            .collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let group_digests = groups.iter().map(|&g| self.levels[0][g]).collect();
+        let stop = self.levels.len() - 1 - cap_height;
+        let mut seen = std::collections::BTreeSet::new();
+        for &g in &groups {
+            let mut idx = g;
+            for lvl in 0..stop {
+                seen.insert((lvl, idx ^ 1));
+                idx >>= 1;
+            }
+        }
+        let copath: Vec<(usize, usize)> = seen.into_iter().collect();
+        let siblings = copath.iter().map(|&(l, pos)| self.levels[l][pos]).collect();
+        MultiOpen {
+            groups,
+            group_digests,
+            copath,
+            siblings,
+        }
+    }
+
+    /// Verify a batched multi-opening against a cap row: the union
+    /// copath covers only the levels below the subtree roots, the
+    /// reconstruction walks up to the cap level, and every revealed
+    /// group's landing digest must equal its cap entry. The copath
+    /// insertion order keeps the sibling-collision discipline of
+    /// [`Self::verify_multi_batched`] (revealed group digests overwrite
+    /// copath entries at the same position).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_multi_batched_capped(
+        domain: &str,
+        n_values: usize,
+        width: usize,
+        value_indices: &[usize],
+        group_values: &[Vec<magnetar_field::Gf128>],
+        copath: &[[u8; DIGEST]],
+        cap: &[[u8; DIGEST]],
+    ) -> Result<(), &'static str> {
+        if !cap.len().is_power_of_two() || cap.is_empty() {
+            return Err("capped multi: bad cap row");
+        }
+        let cap_height = cap.len().trailing_zeros() as usize;
+        let n_groups = n_values / width;
+        if !n_groups.is_power_of_two() || n_groups == 0 {
+            return Err("capped multi: bad value count");
+        }
+        let full_depth = n_groups.trailing_zeros() as usize;
+        if cap_height > full_depth {
+            return Err("capped multi: cap above the root");
+        }
+        let stop = full_depth - cap_height;
+        if value_indices.is_empty() {
+            return Err("capped multi: no indices");
+        }
+        for &i in value_indices {
+            if i >= n_values {
+                return Err("capped multi: index out of range");
+            }
+        }
+        let mut want_groups: Vec<usize> = value_indices.iter().map(|&i| i / width).collect();
+        want_groups.sort_unstable();
+        want_groups.dedup();
+        if group_values.len() != want_groups.len() {
+            return Err("capped multi: group value count mismatch");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &g in &want_groups {
+            let mut idx = g;
+            for lvl in 0..stop {
+                seen.insert((lvl, idx ^ 1));
+                idx >>= 1;
+            }
+        }
+        let want_copath: Vec<(usize, usize)> = seen.into_iter().collect();
+        if copath.len() != want_copath.len() {
+            return Err("capped multi: copath length mismatch");
+        }
+        // Copath first, revealed group digests second (the
+        // sibling-collision overwrite discipline).
+        let mut known: std::collections::BTreeMap<(usize, usize), [u8; DIGEST]> =
+            std::collections::BTreeMap::new();
+        for (k, &(l, pos)) in want_copath.iter().enumerate() {
+            known.insert((l, pos), copath[k]);
+        }
+        for (gi, &g) in want_groups.iter().enumerate() {
+            if group_values[gi].len() != width {
+                return Err("capped multi: group width mismatch");
+            }
+            let d = if width == 1 {
+                LeafHashPrefix::new(domain, n_values).hash(g, group_values[gi][0])
+            } else {
+                BatchedLeafHashPrefix::new(domain, n_values, width)
+                    .hash_group(g, &group_values[gi])
+            };
+            known.insert((0, g), d);
+        }
+        for lvl in 0..stop {
+            let at_level: Vec<usize> = known
+                .keys()
+                .filter(|&&(l, _)| l == lvl)
+                .map(|&(_, p)| p)
+                .collect();
+            for p in at_level {
+                if p % 2 == 1 {
+                    continue;
+                }
+                let sib = p + 1;
+                if let Some(&right) = known.get(&(lvl, sib)) {
+                    let node_pfx = NodeHashPrefix::new(domain, lvl as u64);
+                    let left = known[&(lvl, p)];
+                    let parent = node_pfx.hash(&left, &right);
+                    known.insert((lvl + 1, p >> 1), parent);
+                }
+            }
+        }
+        // Every revealed group must land on its cap entry.
+        for &g in &want_groups {
+            let branch = g >> stop;
+            let got = known
+                .get(&(stop, branch))
+                .copied()
+                .ok_or("capped multi: reconstruction did not reach the cap")?;
+            if got != cap[branch] {
+                return Err("capped multi: subtree root mismatch");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use magnetar_field::Gf128;
+
+    /// The capped openings bind exactly as root openings do: a genuine
+    /// opening passes against the cap row, any tampered value or sibling
+    /// fails, and the single-group landing check covers every revealed
+    /// group (the cap-not-root discipline, after MORPS).
+    #[test]
+    fn capped_open_and_multi_round_trip() {
+        for &(width, n, q, h) in &[
+            (8usize, 1 << 11, 5usize, 3usize),
+            (8, 1 << 12, 5, 4),
+            (1, 1 << 9, 3, 2),
+            (8, 1 << 10, 40, 5),
+        ] {
+            let values: Vec<Gf128> =
+                (0..n).map(|i| Gf128((i as u128).wrapping_mul(0x9e3779b97f4a7c15))).collect();
+            // Width-1 trees are `build`-built (the multi-verifier's
+            // per-value leaf rehash matches `LeafHashPrefix`; the batched
+            // builder at width 1 hashes with the group prefix instead).
+            let tree = if width == 1 {
+                MerkleTree::build("cap-test", &values)
+            } else {
+                MerkleTree::build_batched("cap-test", &values, width)
+            };
+            let cap = tree.cap_row(h).to_vec();
+            assert_eq!(cap.len(), 1 << h);
+            // The degenerate cap (h = 0) is the root.
+            assert_eq!(tree.cap_row(0)[0], tree.root());
+            // Single openings round-trip and reject tampering.
+            for idx in [0usize, 1, width * 3, n / 2, n - 1] {
+                let (leaf, path) = tree.open_capped(idx, h);
+                assert_eq!(path.len(), tree.depth() - h);
+                assert_eq!(
+                    MerkleTree::verify_batched_capped(
+                        "cap-test",
+                        n,
+                        width,
+                        idx,
+                        leaf,
+                        &path,
+                        &cap
+                    )
+                    .unwrap(),
+                    cap[idx / width >> (tree.depth() - h)]
+                );
+                let mut bad = path.clone();
+                bad[0] = [7u8; DIGEST];
+                assert!(MerkleTree::verify_batched_capped(
+                    "cap-test", n, width, idx, leaf, &bad, &cap
+                )
+                .is_err());
+            }
+            // A tampered cap entry fails.
+            let mut bad_cap = cap.clone();
+            bad_cap[0] = [9u8; DIGEST];
+            let (leaf, path) = tree.open_capped(0, h);
+            assert!(MerkleTree::verify_batched_capped(
+                "cap-test", n, width, 0, leaf, &path, &bad_cap
+            )
+            .is_err());
+            // The capped multi-open round-trips at a query set and
+            // rejects a flipped revealed value.
+            let idxs: Vec<usize> = (0..q).map(|i| (i * 2654435761u64 as usize) % n).collect();
+            let mo = tree.open_multi_capped(&idxs, h);
+            let groups: Vec<Vec<Gf128>> = mo
+                .groups
+                .iter()
+                .map(|&g| values[g * width..g * width + width].to_vec())
+                .collect();
+            assert!(mo.copath.iter().all(|&(l, _)| l < tree.depth() - h));
+            MerkleTree::verify_multi_batched_capped(
+                "cap-test",
+                n,
+                width,
+                &idxs,
+                &groups,
+                &mo.siblings,
+                &cap,
+            )
+            .unwrap();
+            let mut bad_groups = groups.clone();
+            bad_groups[0][0] += Gf128(1);
+            assert!(MerkleTree::verify_multi_batched_capped(
+                "cap-test",
+                n,
+                width,
+                &idxs,
+                &bad_groups,
+                &mo.siblings,
+                &cap,
+            )
+            .is_err());
+        }
+    }
+
     /// The parallel grind must return EXACTLY the sequential least passing
     /// nonce (the batched block scan's min-of-block-minima argument) —
     /// byte-identical transcripts on every thread count.

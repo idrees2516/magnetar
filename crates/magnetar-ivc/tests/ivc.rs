@@ -161,10 +161,10 @@ fn ivc_tamper_rejected() {
         p.mosaic.local_rounds[0][0][1] += magnetar_field::Gf128(1);
         assert!(!ok(&p), "tampered mosaic must fail");
     }
-    // 10. A tampered commitment root.
+    // 10. A tampered commitment cap.
     {
         let mut p = clone_of(&proof);
-        p.commitment_root[0] ^= 0xFF;
+        p.commitment_cap[0][0] ^= 0xFF;
         assert!(!ok(&p), "tampered commitment must fail");
     }
     // 11. A tampered inner proof (a twist round).
@@ -180,7 +180,7 @@ fn clone_of(p: &magnetar_ivc::IvcProof) -> magnetar_ivc::IvcProof {
         statements: p.statements.clone(),
         inners: p.inners.clone(),
         segment_digests: p.segment_digests.clone(),
-        commitment_root: p.commitment_root,
+        commitment_cap: p.commitment_cap.clone(),
         pcs_n: p.pcs_n,
         pcs_k: p.pcs_k,
         pcs_domain: p.pcs_domain.clone(),
@@ -218,7 +218,7 @@ fn streaming_matches_sequential() {
             magnetar_cpu::WITNESS_LAYOUT::DEFAULT_CPI,
         );
         // Identical commitment and transcript digests.
-        assert_eq!(seq.commitment_root, stream.commitment_root);
+        assert_eq!(seq.commitment_cap, stream.commitment_cap);
         assert_eq!(seq.segment_digests, stream.segment_digests);
         assert_eq!(seq.pcs_n, stream.pcs_n);
         assert_eq!(seq.ell, stream.ell);

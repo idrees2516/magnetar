@@ -17,7 +17,7 @@ fn proof_size(p: &RingProof) -> usize {
     for r in &p.rounds {
         sz += r.len() * 16;
     }
-    sz += p.level_roots.len() * 32;
+    sz += p.level_caps.iter().map(|c| c.len()).sum::<usize>() * 32;
     sz += 16; // terminal
     for q in &p.queries {
         for lvl in &q.levels {

@@ -99,6 +99,7 @@ pub fn prove_wrap(
     chunk_tree: &MerkleTree,
     chunk_codeword: &magnetar_pcs::code::Codeword,
     chunk_domain: &str,
+    chunk_cap: &[[u8; DIGEST]],
     packed: &[Gf128],
     r_block: &[Gf128],
     r_bit: &[Gf128; 7],
@@ -107,7 +108,11 @@ pub fn prove_wrap(
 ) -> WrapProof {
     // 1. The deep commitment over the same packed table.
     let (codeword, tree, stmt) = commit_table(deep_params, packed);
-    t.absorb_digest("wrap-deep-root", &stmt.root);
+    let mut cap_flat = Vec::with_capacity(stmt.cap.len() * DIGEST);
+    for d in &stmt.cap {
+        cap_flat.extend_from_slice(d);
+    }
+    t.absorb_bytes("wrap-deep-cap", &cap_flat);
     // 2. The ring-switch discharge at the deep rate.
     let ring = prove_ring_switch(
         deep_params,
@@ -133,8 +138,13 @@ pub fn prove_wrap(
         values.push(packed[pos]);
         t.absorb_field(&format!("wrap-val-{i}"), &[packed[pos]]);
     }
-    let chunk_multi = chunk_tree.open_multi(&indices);
-    let deep_multi = tree.open_multi(&indices);
+    // The chunk tree's cap height is the STATEMENT's (a commitment-shape
+    // property, not the spot-check count's): the openings land on the
+    // chunk commitment's own cap entries.
+    let chunk_cap_h = chunk_cap.len().trailing_zeros() as usize;
+    let chunk_multi = chunk_tree.open_multi_capped(&indices, chunk_cap_h);
+    let deep_cap_h = stmt.cap.len().trailing_zeros() as usize;
+    let deep_multi = tree.open_multi_capped(&indices, deep_cap_h);
     let w_c = chunk_tree.width();
     let w_d = tree.width();
     let chunk_groups: Vec<Vec<Gf128>> = chunk_multi
@@ -185,7 +195,11 @@ pub fn verify_wrap(
     wrap: &WrapProof,
     t: &mut Transcript,
 ) -> Result<(), &'static str> {
-    t.absorb_digest("wrap-deep-root", &wrap.deep.root);
+    let mut cap_flat = Vec::with_capacity(wrap.deep.cap.len() * DIGEST);
+    for d in &wrap.deep.cap {
+        cap_flat.extend_from_slice(d);
+    }
+    t.absorb_bytes("wrap-deep-cap", &cap_flat);
     verify_ring_switch(
         &wrap.deep,
         &wrap.deep_params,
@@ -226,32 +240,30 @@ pub fn verify_wrap(
             return Err("wrap: position out of packed range");
         }
     }
-    // The chunk side: the union copath reconstructs the chunk root.
-    let root = MerkleTree::verify_multi_batched(
+    // The chunk side: the union copath lands on the chunk commitment's
+    // cap entries (the cap height is the statement's — a commitment-shape
+    // property).
+    MerkleTree::verify_multi_batched_capped(
         &chunk_dom,
         chunk_leaves,
         chunk_w,
         &indices,
         &c.chunk_groups,
         &c.chunk_copath,
+        &chunk_stmt.cap,
     )
     .map_err(|_| "wrap: chunk multi-open rejected")?;
-    if root != chunk_stmt.root {
-        return Err("wrap: chunk root mismatch");
-    }
     // The deep side.
-    let root2 = MerkleTree::verify_multi_batched(
+    MerkleTree::verify_multi_batched_capped(
         &deep_dom,
         deep_leaves,
         deep_w,
         &indices,
         &c.deep_groups,
         &c.deep_copath,
+        &wrap.deep.cap,
     )
     .map_err(|_| "wrap: deep multi-open rejected")?;
-    if root2 != wrap.deep.root {
-        return Err("wrap: deep root mismatch");
-    }
     // Every sampled value must sit at its position in BOTH revealed
     // groups (the sampled-position binding). The group lists are in
     // ascending index order, so each value's covering group is found by

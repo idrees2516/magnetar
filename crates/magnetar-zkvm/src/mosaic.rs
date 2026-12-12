@@ -311,7 +311,9 @@ pub fn pack_mosaic_split(
         pack_by_pieces(&pieces, tables, &mut packed);
     }
     let stmt = PcsStatement {
-        root: [0u8; 32],
+        // The split path never materializes the combined tree: the real
+        // binding is the split ring's root-layer root (a one-digest cap).
+        cap: vec![[0u8; 32]],
         n,
         k: params.k,
         domain: params.domain.clone(),
@@ -363,7 +365,12 @@ pub fn commit_mosaic_split(
         magnetar_pcs::eval::fold_tree_width(codeword.values.len()),
     );
     let stmt = PcsStatement {
-        root: tree.root(),
+        cap: tree
+            .cap_row(magnetar_pcs::eval::cap_height(
+                params.queries,
+                tree.depth(),
+            ))
+            .to_vec(),
         n,
         k: params.k,
         domain: params.domain.clone(),
@@ -481,6 +488,7 @@ pub fn prove_mosaic_hier(
                 cm.tree.as_ref().expect("monolithic commitment"),
                 cm.codeword.as_ref().expect("monolithic codeword"),
                 &cm.stmt.domain,
+                &cm.stmt.cap,
                 &cm.packed,
                 &r_block,
                 &r_bit_arr,

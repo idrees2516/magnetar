@@ -738,28 +738,56 @@ pub fn round_value(claim: Gf128, msg: [Gf128; 2], r: Gf128) -> Gf128 {
     msg[0] + mul(r, claim + msg[1]) + mul(mul(r, r), msg[1])
 }
 
-/// `<a, b>` over the same-layout tables (parallel).
+/// `<a, b>` over the same-layout tables (parallel). The chunks run the
+/// deferred-reduction accumulator ([`magnetar_field::Acc256`]): the
+/// unreduced products XOR-accumulate and reduce once per chunk —
+/// reduction is F₂-linear, so the folded value is exactly the XOR-sum
+/// of the individually reduced products.
 fn dot_tables(a: &[Gf128], b: &[Gf128]) -> Gf128 {
     a.par_chunks(1 << 10)
         .zip(b.par_chunks(1 << 10))
-        .map(|(x, y)| x.iter().zip(y).fold(ZERO, |acc, (&u, &v)| acc + mul(u, v)))
-        .reduce(|| ZERO, |x, y| x + y)
+        .map(|(x, y)| {
+            let mut acc = magnetar_field::Acc256::zero();
+            for (&u, &v) in x.iter().zip(y) {
+                acc.mac(u, v);
+            }
+            acc
+        })
+        .reduce(magnetar_field::Acc256::zero, |mut x, y| {
+            x.xor_into(y);
+            x
+        })
+        .get()
 }
 
-/// `<f_0, eq>` and `<f_1, eq>` for the halves `f[2j]`, `f[2j+1]`.
+/// `<f_0, eq>` and `<f_1, eq>` for the halves `f[2j]`, `f[2j+1]` — the
+/// two halves share one unreduced pass (the deferred-reduction
+/// accumulator, one reduction per half per chunk).
 fn dot_halves(f: &[Gf128], eq: &[Gf128]) -> (Gf128, Gf128) {
     debug_assert_eq!(f.len(), 2 * eq.len());
-    f.par_chunks(2 << 10)
+    let (a, b) = f
+        .par_chunks(2 << 10)
         .zip(eq.par_chunks(1 << 10))
         .map(|(fc, ec)| {
-            let (mut a, mut b) = (ZERO, ZERO);
+            let (mut a, mut b) = (
+                magnetar_field::Acc256::zero(),
+                magnetar_field::Acc256::zero(),
+            );
             for (pair, &e) in fc.chunks_exact(2).zip(ec) {
-                a += mul(pair[0], e);
-                b += mul(pair[1], e);
+                a.mac(pair[0], e);
+                b.mac(pair[1], e);
             }
             (a, b)
         })
-        .reduce(|| (ZERO, ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
+        .reduce(
+            || (magnetar_field::Acc256::zero(), magnetar_field::Acc256::zero()),
+            |(mut x, mut y), (x2, y2)| {
+                x.xor_into(x2);
+                y.xor_into(y2);
+                (x, y)
+            },
+        );
+    (a.get(), b.get())
 }
 
 // ----------------------------------------------------------------------

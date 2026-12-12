@@ -202,6 +202,61 @@ pub fn mul(a: Gf128, b: Gf128) -> Gf128 {
     reduce256(clmul128(a, b))
 }
 
+/// Deferred-reduction accumulator for sums of products (the Acc256
+/// discipline, after MORPS's `morps-field` kernels): every `mac` XORs the
+/// **unreduced** 256-bit carry-less product into the two accumulator
+/// halves, and `get` reduces once at the end. Reduction is F₂-linear, so
+/// `reduce(Σᵢ pᵢ) = Σᵢ reduce(pᵢ)`: the folded value is exactly the
+/// XOR-sum of the individually reduced products, bit for bit — a dot
+/// product computed this way is byte-identical to the per-element form
+/// while paying one reduction per run instead of one per element.
+#[derive(Clone, Copy, Debug)]
+pub struct Acc256 {
+    lo: u128,
+    hi: u128,
+}
+
+impl Acc256 {
+    /// The zero accumulator.
+    #[inline]
+    pub const fn zero() -> Self {
+        Acc256 { lo: 0, hi: 0 }
+    }
+
+    /// An accumulator from already-XOR-folded unreduced halves (the SIMD
+    /// kernels' horizontal step hands one reduction to [`Acc256::get`]).
+    #[inline]
+    pub const fn from_halves(lo: u128, hi: u128) -> Self {
+        Acc256 { lo, hi }
+    }
+
+    /// XOR-accumulate the unreduced product `a · b`.
+    #[inline]
+    pub fn mac(&mut self, a: Gf128, b: Gf128) {
+        let t = clmul128(a, b);
+        self.lo ^= (t[0] as u128) | ((t[1] as u128) << 64);
+        self.hi ^= (t[2] as u128) | ((t[3] as u128) << 64);
+    }
+
+    /// The folded field element: one reduction of the accumulated halves.
+    #[inline]
+    pub fn get(&self) -> Gf128 {
+        reduce256([
+            self.lo as u64,
+            (self.lo >> 64) as u64,
+            self.hi as u64,
+            (self.hi >> 64) as u64,
+        ])
+    }
+
+    /// XOR another accumulator into this one (linearity of the fold).
+    #[inline]
+    pub fn xor_into(&mut self, other: Acc256) {
+        self.lo ^= other.lo;
+        self.hi ^= other.hi;
+    }
+}
+
 /// Multiply by a **bit-valued** factor (`b ∈ {0, 1}`, the small-value
 /// setting of the sum-check papers): `r · b` is `r` or `0` — a branchless
 /// select, no CLMUL. Caller guarantees `b.0 ∈ {0, 1}` (the engine detects
@@ -263,6 +318,59 @@ impl rand::distr::Distribution<Gf128> for rand::distr::StandardUniform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acc256_matches_reduced_dot() {
+        // The deferred-reduction accumulator folds exactly the XOR-sum of
+        // the individually reduced products (the Acc256 discipline).
+        let mut seed = 0x9e3779b97f4a7c15u128;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [1usize, 2, 3, 7, 64, 100, 1024] {
+            let a: Vec<Gf128> = (0..n).map(|_| Gf128(next())).collect();
+            let b: Vec<Gf128> = (0..n).map(|_| Gf128(next())).collect();
+            let mut reduced = ZERO;
+            for i in 0..n {
+                reduced += mul(a[i], b[i]);
+            }
+            let mut acc = Acc256::zero();
+            for i in 0..n {
+                acc.mac(a[i], b[i]);
+            }
+            assert_eq!(acc.get(), reduced, "n={n}");
+        }
+    }
+
+    #[test]
+    fn acc256_xor_into_is_additive() {
+        let mut seed = 0x1234_5678_9abc_def0u128;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut x = Acc256::zero();
+        let mut y = Acc256::zero();
+        let mut xr = ZERO;
+        let mut yr = ZERO;
+        for _ in 0..100 {
+            let a = Gf128(next());
+            let b = Gf128(next());
+            x.mac(a, b);
+            xr += mul(a, b);
+            let c = Gf128(next());
+            let d = Gf128(next());
+            y.mac(c, d);
+            yr += mul(c, d);
+        }
+        x.xor_into(y);
+        assert_eq!(x.get(), xr + yr);
+    }
 
     fn slow_mul(mut a: u128, mut b: u128) -> u128 {
         // Russian peasant with branchless fold; reference implementation.

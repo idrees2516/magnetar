@@ -247,11 +247,73 @@ mod imp512 {
         )
     }
 
+    /// The unreduced Karatsuba product on lane-packed registers —
+    /// [`Self::mul_mm`] minus the final reduction. The deferred-reduction
+    /// discipline (after MORPS's `Acc256` kernels): a sum of products
+    /// XOR-accumulates these halves and reduces once per run; reduction is
+    /// F₂-linear, so the fold is bit-identical to reducing each product.
+    #[inline(always)]
+    unsafe fn mul_mm_unreduced(va: __m512i, vb: __m512i) -> (__m512i, __m512i) {
+        let lo = _mm512_clmulepi64_epi128(va, vb, 0x00);
+        let hi = _mm512_clmulepi64_epi128(va, vb, 0x11);
+        let sw = swap_idx();
+        let ax = _mm512_xor_si512(va, _mm512_permutexvar_epi64(sw, va));
+        let bx = _mm512_xor_si512(vb, _mm512_permutexvar_epi64(sw, vb));
+        let mid = _mm512_clmulepi64_epi128(ax, bx, 0x00);
+        let c = _mm512_xor_si512(_mm512_xor_si512(mid, lo), hi);
+        let c_swapped = _mm512_permutexvar_epi64(sw, c);
+        let t_lo = _mm512_xor_si512(lo, _mm512_and_si512(c_swapped, odd_mask()));
+        let t_hi = _mm512_xor_si512(hi, _mm512_and_si512(c_swapped, even_mask()));
+        (t_lo, t_hi)
+    }
+
+    /// XOR the four lanes of a 512-bit register into one 128-bit value.
+    #[inline(always)]
+    unsafe fn hsum128(v: __m512i) -> u128 {
+        use std::arch::x86_64::{
+            _mm256_extracti128_si256, _mm256_xor_si256, _mm512_extracti64x4_epi64,
+            _mm_xor_si128,
+        };
+        let lo = _mm512_extracti64x4_epi64(v, 0);
+        let hi = _mm512_extracti64x4_epi64(v, 1);
+        let x = _mm256_xor_si256(lo, hi);
+        let lo128 = _mm256_extracti128_si256(x, 0);
+        let hi128 = _mm256_extracti128_si256(x, 1);
+        let r = _mm_xor_si128(lo128, hi128);
+        let w = cast128(r);
+        (w[0] as u128) | ((w[1] as u128) << 64)
+    }
+
+    /// The deferred reduction of an accumulated (lo, hi) pair: XOR the
+    /// lanes, then reduce the folded 256-bit value once.
+    #[inline(always)]
+    unsafe fn hsum_get(vlo: __m512i, vhi: __m512i) -> crate::gf128::Gf128 {
+        crate::gf128::Acc256::from_halves(hsum128(vlo), hsum128(vhi)).get()
+    }
+
     impl Avx {
         /// The pipeline exposed for the sibling fold modules.
         #[target_feature(enable = "avx512f,vpclmulqdq")]
         pub unsafe fn mul_mm_public(&self, va: __m512i, vb: __m512i) -> __m512i {
             mul_mm(va, vb)
+        }
+
+        /// The unreduced product exposed for the deferred-reduction dots
+        /// ([`super::dot_vv`]): XOR-accumulate the halves, reduce once.
+        #[target_feature(enable = "avx512f,vpclmulqdq")]
+        pub unsafe fn mul_mm_unreduced_public(
+            &self,
+            va: __m512i,
+            vb: __m512i,
+        ) -> (__m512i, __m512i) {
+            mul_mm_unreduced(va, vb)
+        }
+
+        /// The horizontal fold of an accumulated (lo, hi) pair (see
+        /// [`hsum_get`]).
+        #[target_feature(enable = "avx512f,vpclmulqdq")]
+        pub unsafe fn hsum_get_public(&self, vlo: __m512i, vhi: __m512i) -> crate::gf128::Gf128 {
+            hsum_get(vlo, vhi)
         }
 
         #[target_feature(enable = "avx512f,vpclmulqdq")]
@@ -276,7 +338,17 @@ mod imp512 {
             n4: usize,
         ) {
             let zero = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, 0);
-            let (mut a0, mut a1c, mut a2c) = (zero, zero, zero);
+            // The deferred-reduction discipline (after MORPS's round
+            // kernels): the degree-2 message needs three pair products,
+            // not four — `y + z = K + x + w` in characteristic 2 with
+            // `K = (a1+d1)(a2+d2)` the Karatsuba middle — and none of the
+            // three is reduced inside the loop: the unreduced 256-bit
+            // halves XOR-accumulate per coefficient (reduction is
+            // F₂-linear, so the fold is bit-identical) and each
+            // coefficient reduces once at the end.
+            let (mut xlo, mut xhi) = (zero, zero);
+            let (mut wlo, mut whi) = (zero, zero);
+            let (mut klo, mut khi) = (zero, zero);
             for i in 0..n4 {
                 let b = base + 4 * i;
                 let a1v = _mm512_loadu_si512(f1.as_ptr().add(b).cast());
@@ -285,31 +357,39 @@ mod imp512 {
                 let a2v = _mm512_loadu_si512(f2.as_ptr().add(b).cast());
                 let d2v =
                     _mm512_xor_si512(a2v, _mm512_loadu_si512(f2.as_ptr().add(b + block).cast()));
-                let x = mul_mm(a1v, a2v);
-                let y = mul_mm(a1v, d2v);
-                let z = mul_mm(d1v, a2v);
-                let w = mul_mm(d1v, d2v);
-                a0 = _mm512_xor_si512(a0, x);
-                a1c = _mm512_xor_si512(a1c, _mm512_xor_si512(y, z));
-                a2c = _mm512_xor_si512(a2c, w);
+                let (tlo, thi) = mul_mm_unreduced(a1v, a2v);
+                xlo = _mm512_xor_si512(xlo, tlo);
+                xhi = _mm512_xor_si512(xhi, thi);
+                let (tlo, thi) = mul_mm_unreduced(d1v, d2v);
+                wlo = _mm512_xor_si512(wlo, tlo);
+                whi = _mm512_xor_si512(whi, thi);
+                let (tlo, thi) = mul_mm_unreduced(
+                    _mm512_xor_si512(a1v, d1v),
+                    _mm512_xor_si512(a2v, d2v),
+                );
+                klo = _mm512_xor_si512(klo, tlo);
+                khi = _mm512_xor_si512(khi, thi);
             }
-            let mut r0 = [Gf128(0); 4];
-            let mut r1 = [Gf128(0); 4];
-            let mut r2 = [Gf128(0); 4];
-            _mm512_storeu_si512(r0.as_mut_ptr().cast(), a0);
-            _mm512_storeu_si512(r1.as_mut_ptr().cast(), a1c);
-            _mm512_storeu_si512(r2.as_mut_ptr().cast(), a2c);
-            for o in 0..4 {
+            // c1's products: the Karatsuba identity `y + z = K + x + w`
+            // holds on the unreduced halves, so the XOR happens before the
+            // one reduction per coefficient.
+            let yzlo = _mm512_xor_si512(_mm512_xor_si512(klo, xlo), wlo);
+            let yzhi = _mm512_xor_si512(_mm512_xor_si512(khi, xhi), whi);
+            let a0 = hsum_get(xlo, xhi);
+            let a1c = hsum_get(yzlo, yzhi);
+            let a2c = hsum_get(wlo, whi);
+            let add3 = |acc: &mut [Gf128], r0: Gf128, r1: Gf128, r2: Gf128| {
                 if c0 == crate::gf128::ONE {
-                    acc[0] += r0[o];
-                    acc[1] += r1[o];
-                    acc[2] += r2[o];
+                    acc[0] += r0;
+                    acc[1] += r1;
+                    acc[2] += r2;
                 } else {
-                    acc[0] += crate::gf128::mul(c0, r0[o]);
-                    acc[1] += crate::gf128::mul(c0, r1[o]);
-                    acc[2] += crate::gf128::mul(c0, r2[o]);
+                    acc[0] += crate::gf128::mul(c0, r0);
+                    acc[1] += crate::gf128::mul(c0, r1);
+                    acc[2] += crate::gf128::mul(c0, r2);
                 }
-            }
+            };
+            add3(acc, a0, a1c, a2c);
         }
 
         #[target_feature(enable = "avx512f,vpclmulqdq")]
@@ -325,7 +405,22 @@ mod imp512 {
             n4: usize,
         ) {
             let zero = _mm512_set_epi64(0, 0, 0, 0, 0, 0, 0, 0);
-            let (mut q0, mut q1, mut q2, mut q3) = (zero, zero, zero, zero);
+            // Two-level Karatsuba with the level-2 products deferred:
+            // level 1 needs the reduced pair products `x = a1·a2`,
+            // `w = d1·d2`, `s1 = y+z = K+x+w` as operands, so its three
+            // unreduced products reduce once each; level 2 is the
+            // (x, s1, w) × (a3, d3) outer product, of which Karatsuba
+            // sends five of six — `q1 = x·d3 + s1·a3 = KA + x·a3 +
+            // s1·d3` with `KA = (x+s1)(a3+d3)` — and those five
+            // XOR-accumulate **unreduced** across the loop (reduction is
+            // F₂-linear; the fold is bit-identical), one reduction each
+            // at the end. Twelve full multiplies per block become eight,
+            // and ten in-loop reductions become three.
+            let (mut p1lo, mut p1hi) = (zero, zero); // x · a3
+            let (mut p2lo, mut p2hi) = (zero, zero); // s1 · d3
+            let (mut p3lo, mut p3hi) = (zero, zero); // w · a3
+            let (mut p4lo, mut p4hi) = (zero, zero); // w · d3
+            let (mut kalo, mut kahi) = (zero, zero); // (x+s1)(a3+d3)
             for i in 0..n4 {
                 let b = base + 4 * i;
                 let a1v = _mm512_loadu_si512(f1.as_ptr().add(b).cast());
@@ -337,36 +432,59 @@ mod imp512 {
                 let a3v = _mm512_loadu_si512(f3.as_ptr().add(b).cast());
                 let d3v =
                     _mm512_xor_si512(a3v, _mm512_loadu_si512(f3.as_ptr().add(b + block).cast()));
-                let x = mul_mm(a1v, a2v);
-                let y = mul_mm(a1v, d2v);
-                let z = mul_mm(d1v, a2v);
-                let w = mul_mm(d1v, d2v);
-                let s1 = _mm512_xor_si512(y, z);
-                q0 = _mm512_xor_si512(q0, mul_mm(x, a3v));
-                q1 = _mm512_xor_si512(q1, _mm512_xor_si512(mul_mm(x, d3v), mul_mm(s1, a3v)));
-                q2 = _mm512_xor_si512(q2, _mm512_xor_si512(mul_mm(s1, d3v), mul_mm(w, a3v)));
-                q3 = _mm512_xor_si512(q3, mul_mm(w, d3v));
+                // Level 1: x, w, and the Karatsuba middle K — unreduced
+                // products, reduced once each (level-2 operands).
+                let (xlo, xhi) = mul_mm_unreduced(a1v, a2v);
+                let (wlo, whi) = mul_mm_unreduced(d1v, d2v);
+                let (klo, khi) = mul_mm_unreduced(
+                    _mm512_xor_si512(a1v, d1v),
+                    _mm512_xor_si512(a2v, d2v),
+                );
+                let x = reduce_hi_lo(xlo, xhi);
+                let w = reduce_hi_lo(wlo, whi);
+                let s1 = reduce_hi_lo(
+                    _mm512_xor_si512(_mm512_xor_si512(klo, xlo), wlo),
+                    _mm512_xor_si512(_mm512_xor_si512(khi, xhi), whi),
+                );
+                // Level 2: five of the six outer products, unreduced and
+                // accumulated across the loop.
+                let (tlo, thi) = mul_mm_unreduced(x, a3v);
+                p1lo = _mm512_xor_si512(p1lo, tlo);
+                p1hi = _mm512_xor_si512(p1hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(s1, d3v);
+                p2lo = _mm512_xor_si512(p2lo, tlo);
+                p2hi = _mm512_xor_si512(p2hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(w, a3v);
+                p3lo = _mm512_xor_si512(p3lo, tlo);
+                p3hi = _mm512_xor_si512(p3hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(w, d3v);
+                p4lo = _mm512_xor_si512(p4lo, tlo);
+                p4hi = _mm512_xor_si512(p4hi, thi);
+                let (tlo, thi) =
+                    mul_mm_unreduced(_mm512_xor_si512(x, s1), _mm512_xor_si512(a3v, d3v));
+                kalo = _mm512_xor_si512(kalo, tlo);
+                kahi = _mm512_xor_si512(kahi, thi);
             }
-            let mut r0 = [Gf128(0); 4];
-            let mut r1 = [Gf128(0); 4];
-            let mut r2 = [Gf128(0); 4];
-            let mut r3 = [Gf128(0); 4];
-            _mm512_storeu_si512(r0.as_mut_ptr().cast(), q0);
-            _mm512_storeu_si512(r1.as_mut_ptr().cast(), q1);
-            _mm512_storeu_si512(r2.as_mut_ptr().cast(), q2);
-            _mm512_storeu_si512(r3.as_mut_ptr().cast(), q3);
-            for o in 0..4 {
-                if c0 == crate::gf128::ONE {
-                    acc[0] += r0[o];
-                    acc[1] += r1[o];
-                    acc[2] += r2[o];
-                    acc[3] += r3[o];
-                } else {
-                    acc[0] += crate::gf128::mul(c0, r0[o]);
-                    acc[1] += crate::gf128::mul(c0, r1[o]);
-                    acc[2] += crate::gf128::mul(c0, r2[o]);
-                    acc[3] += crate::gf128::mul(c0, r3[o]);
-                }
+            // q1's Karatsuba identity on the unreduced halves, then one
+            // reduction per coefficient.
+            let q1lo = _mm512_xor_si512(_mm512_xor_si512(kalo, p1lo), p2lo);
+            let q1hi = _mm512_xor_si512(_mm512_xor_si512(kahi, p1hi), p2hi);
+            let q2lo = _mm512_xor_si512(p2lo, p3lo);
+            let q2hi = _mm512_xor_si512(p2hi, p3hi);
+            let q0 = hsum_get(p1lo, p1hi);
+            let q1 = hsum_get(q1lo, q1hi);
+            let q2 = hsum_get(q2lo, q2hi);
+            let q3 = hsum_get(p4lo, p4hi);
+            if c0 == crate::gf128::ONE {
+                acc[0] += q0;
+                acc[1] += q1;
+                acc[2] += q2;
+                acc[3] += q3;
+            } else {
+                acc[0] += crate::gf128::mul(c0, q0);
+                acc[1] += crate::gf128::mul(c0, q1);
+                acc[2] += crate::gf128::mul(c0, q2);
+                acc[3] += crate::gf128::mul(c0, q3);
             }
         }
 
@@ -452,6 +570,14 @@ mod imp256 {
 
     #[inline(always)]
     unsafe fn mul_mm(va: __m256i, vb: __m256i) -> __m256i {
+        let (t_lo, t_hi) = mul_mm_unreduced(va, vb);
+        reduce_hi_lo(t_lo, t_hi)
+    }
+
+    /// The unreduced Karatsuba product (see `imp512::mul_mm_unreduced`):
+    /// XOR-accumulate the halves, reduce once per run.
+    #[inline(always)]
+    unsafe fn mul_mm_unreduced(va: __m256i, vb: __m256i) -> (__m256i, __m256i) {
         let lo = _mm256_clmulepi64_epi128(va, vb, 0x00);
         let hi = _mm256_clmulepi64_epi128(va, vb, 0x11);
         let ax = _mm256_xor_si256(va, _mm256_permute4x64_epi64(va, 0b1011_0001));
@@ -461,7 +587,25 @@ mod imp256 {
         let c_swapped = _mm256_permute4x64_epi64(c, 0b1011_0001);
         let t_lo = _mm256_xor_si256(lo, _mm256_and_si256(c_swapped, odd_mask()));
         let t_hi = _mm256_xor_si256(hi, _mm256_and_si256(c_swapped, even_mask()));
-        reduce_hi_lo(t_lo, t_hi)
+        (t_lo, t_hi)
+    }
+
+    /// XOR the two lanes of a 256-bit register into one 128-bit value.
+    #[inline(always)]
+    unsafe fn hsum128(v: __m256i) -> u128 {
+        use std::arch::x86_64::{_mm256_extracti128_si256, _mm_xor_si128};
+        let lo128 = _mm256_extracti128_si256(v, 0);
+        let hi128 = _mm256_extracti128_si256(v, 1);
+        let r = _mm_xor_si128(lo128, hi128);
+        let w = cast128(r);
+        (w[0] as u128) | ((w[1] as u128) << 64)
+    }
+
+    /// The deferred reduction of an accumulated (lo, hi) pair (see
+    /// `imp512::hsum_get`).
+    #[inline(always)]
+    unsafe fn hsum_get(vlo: __m256i, vhi: __m256i) -> crate::gf128::Gf128 {
+        crate::gf128::Acc256::from_halves(hsum128(vlo), hsum128(vhi)).get()
     }
 
     #[inline(always)]
@@ -526,6 +670,24 @@ mod imp256 {
             mul_mm(va, vb)
         }
 
+        /// The unreduced product exposed for the deferred-reduction dots
+        /// ([`super::dot_vv`]): XOR-accumulate the halves, reduce once.
+        #[target_feature(enable = "avx2,pclmulqdq")]
+        pub unsafe fn mul_mm_unreduced_public(
+            &self,
+            va: __m256i,
+            vb: __m256i,
+        ) -> (__m256i, __m256i) {
+            mul_mm_unreduced(va, vb)
+        }
+
+        /// The horizontal fold of an accumulated (lo, hi) pair (see
+        /// [`hsum_get`]).
+        #[target_feature(enable = "avx2,pclmulqdq")]
+        pub unsafe fn hsum_get_public(&self, vlo: __m256i, vhi: __m256i) -> crate::gf128::Gf128 {
+            hsum_get(vlo, vhi)
+        }
+
         #[target_feature(enable = "avx2,pclmulqdq")]
         pub unsafe fn mul2(&self, a: [Gf128; 2], b: [Gf128; 2]) -> [Gf128; 2] {
             let va = _mm256_loadu_si256(a.as_ptr().cast());
@@ -548,7 +710,12 @@ mod imp256 {
             n2: usize,
         ) {
             let zero = _mm256_set1_epi64x(0);
-            let (mut a0, mut a1c, mut a2c) = (zero, zero, zero);
+            // The deferred-reduction discipline (see imp512::msg2): three
+            // unreduced Karatsuba products, `y + z = K + x + w`, one
+            // reduction per coefficient at the end — bit-identical.
+            let (mut xlo, mut xhi) = (zero, zero);
+            let (mut wlo, mut whi) = (zero, zero);
+            let (mut klo, mut khi) = (zero, zero);
             for i in 0..n2 {
                 let b = base + 2 * i;
                 let a1v = _mm256_loadu_si256(f1.as_ptr().add(b).cast());
@@ -557,30 +724,32 @@ mod imp256 {
                 let a2v = _mm256_loadu_si256(f2.as_ptr().add(b).cast());
                 let d2v =
                     _mm256_xor_si256(a2v, _mm256_loadu_si256(f2.as_ptr().add(b + block).cast()));
-                let x = mul_mm(a1v, a2v);
-                let y = mul_mm(a1v, d2v);
-                let z = mul_mm(d1v, a2v);
-                let w = mul_mm(d1v, d2v);
-                a0 = _mm256_xor_si256(a0, x);
-                a1c = _mm256_xor_si256(a1c, _mm256_xor_si256(y, z));
-                a2c = _mm256_xor_si256(a2c, w);
+                let (tlo, thi) = mul_mm_unreduced(a1v, a2v);
+                xlo = _mm256_xor_si256(xlo, tlo);
+                xhi = _mm256_xor_si256(xhi, thi);
+                let (tlo, thi) = mul_mm_unreduced(d1v, d2v);
+                wlo = _mm256_xor_si256(wlo, tlo);
+                whi = _mm256_xor_si256(whi, thi);
+                let (tlo, thi) = mul_mm_unreduced(
+                    _mm256_xor_si256(a1v, d1v),
+                    _mm256_xor_si256(a2v, d2v),
+                );
+                klo = _mm256_xor_si256(klo, tlo);
+                khi = _mm256_xor_si256(khi, thi);
             }
-            let mut r0 = [Gf128(0); 2];
-            let mut r1 = [Gf128(0); 2];
-            let mut r2 = [Gf128(0); 2];
-            _mm256_storeu_si256(r0.as_mut_ptr().cast(), a0);
-            _mm256_storeu_si256(r1.as_mut_ptr().cast(), a1c);
-            _mm256_storeu_si256(r2.as_mut_ptr().cast(), a2c);
-            for o in 0..2 {
-                if c0 == crate::gf128::ONE {
-                    acc[0] += r0[o];
-                    acc[1] += r1[o];
-                    acc[2] += r2[o];
-                } else {
-                    acc[0] += crate::gf128::mul(c0, r0[o]);
-                    acc[1] += crate::gf128::mul(c0, r1[o]);
-                    acc[2] += crate::gf128::mul(c0, r2[o]);
-                }
+            let yzlo = _mm256_xor_si256(_mm256_xor_si256(klo, xlo), wlo);
+            let yzhi = _mm256_xor_si256(_mm256_xor_si256(khi, xhi), whi);
+            let a0 = hsum_get(xlo, xhi);
+            let a1c = hsum_get(yzlo, yzhi);
+            let a2c = hsum_get(wlo, whi);
+            if c0 == crate::gf128::ONE {
+                acc[0] += a0;
+                acc[1] += a1c;
+                acc[2] += a2c;
+            } else {
+                acc[0] += crate::gf128::mul(c0, a0);
+                acc[1] += crate::gf128::mul(c0, a1c);
+                acc[2] += crate::gf128::mul(c0, a2c);
             }
         }
 
@@ -597,7 +766,14 @@ mod imp256 {
             n2: usize,
         ) {
             let zero = _mm256_set1_epi64x(0);
-            let (mut q0, mut q1, mut q2, mut q3) = (zero, zero, zero, zero);
+            // Two-level Karatsuba, level-2 deferred (see imp512::msg3):
+            // eight full multiplies per block instead of twelve, three
+            // in-loop reductions instead of ten — bit-identical.
+            let (mut p1lo, mut p1hi) = (zero, zero); // x · a3
+            let (mut p2lo, mut p2hi) = (zero, zero); // s1 · d3
+            let (mut p3lo, mut p3hi) = (zero, zero); // w · a3
+            let (mut p4lo, mut p4hi) = (zero, zero); // w · d3
+            let (mut kalo, mut kahi) = (zero, zero); // (x+s1)(a3+d3)
             for i in 0..n2 {
                 let b = base + 2 * i;
                 let a1v = _mm256_loadu_si256(f1.as_ptr().add(b).cast());
@@ -609,36 +785,53 @@ mod imp256 {
                 let a3v = _mm256_loadu_si256(f3.as_ptr().add(b).cast());
                 let d3v =
                     _mm256_xor_si256(a3v, _mm256_loadu_si256(f3.as_ptr().add(b + block).cast()));
-                let x = mul_mm(a1v, a2v);
-                let y = mul_mm(a1v, d2v);
-                let z = mul_mm(d1v, a2v);
-                let w = mul_mm(d1v, d2v);
-                let s1 = _mm256_xor_si256(y, z);
-                q0 = _mm256_xor_si256(q0, mul_mm(x, a3v));
-                q1 = _mm256_xor_si256(q1, _mm256_xor_si256(mul_mm(x, d3v), mul_mm(s1, a3v)));
-                q2 = _mm256_xor_si256(q2, _mm256_xor_si256(mul_mm(s1, d3v), mul_mm(w, a3v)));
-                q3 = _mm256_xor_si256(q3, mul_mm(w, d3v));
+                let (xlo, xhi) = mul_mm_unreduced(a1v, a2v);
+                let (wlo, whi) = mul_mm_unreduced(d1v, d2v);
+                let (klo, khi) = mul_mm_unreduced(
+                    _mm256_xor_si256(a1v, d1v),
+                    _mm256_xor_si256(a2v, d2v),
+                );
+                let x = reduce_hi_lo(xlo, xhi);
+                let w = reduce_hi_lo(wlo, whi);
+                let s1 = reduce_hi_lo(
+                    _mm256_xor_si256(_mm256_xor_si256(klo, xlo), wlo),
+                    _mm256_xor_si256(_mm256_xor_si256(khi, xhi), whi),
+                );
+                let (tlo, thi) = mul_mm_unreduced(x, a3v);
+                p1lo = _mm256_xor_si256(p1lo, tlo);
+                p1hi = _mm256_xor_si256(p1hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(s1, d3v);
+                p2lo = _mm256_xor_si256(p2lo, tlo);
+                p2hi = _mm256_xor_si256(p2hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(w, a3v);
+                p3lo = _mm256_xor_si256(p3lo, tlo);
+                p3hi = _mm256_xor_si256(p3hi, thi);
+                let (tlo, thi) = mul_mm_unreduced(w, d3v);
+                p4lo = _mm256_xor_si256(p4lo, tlo);
+                p4hi = _mm256_xor_si256(p4hi, thi);
+                let (tlo, thi) =
+                    mul_mm_unreduced(_mm256_xor_si256(x, s1), _mm256_xor_si256(a3v, d3v));
+                kalo = _mm256_xor_si256(kalo, tlo);
+                kahi = _mm256_xor_si256(kahi, thi);
             }
-            let mut r0 = [Gf128(0); 2];
-            let mut r1 = [Gf128(0); 2];
-            let mut r2 = [Gf128(0); 2];
-            let mut r3 = [Gf128(0); 2];
-            _mm256_storeu_si256(r0.as_mut_ptr().cast(), q0);
-            _mm256_storeu_si256(r1.as_mut_ptr().cast(), q1);
-            _mm256_storeu_si256(r2.as_mut_ptr().cast(), q2);
-            _mm256_storeu_si256(r3.as_mut_ptr().cast(), q3);
-            for o in 0..2 {
-                if c0 == crate::gf128::ONE {
-                    acc[0] += r0[o];
-                    acc[1] += r1[o];
-                    acc[2] += r2[o];
-                    acc[3] += r3[o];
-                } else {
-                    acc[0] += crate::gf128::mul(c0, r0[o]);
-                    acc[1] += crate::gf128::mul(c0, r1[o]);
-                    acc[2] += crate::gf128::mul(c0, r2[o]);
-                    acc[3] += crate::gf128::mul(c0, r3[o]);
-                }
+            let q1lo = _mm256_xor_si256(_mm256_xor_si256(kalo, p1lo), p2lo);
+            let q1hi = _mm256_xor_si256(_mm256_xor_si256(kahi, p1hi), p2hi);
+            let q2lo = _mm256_xor_si256(p2lo, p3lo);
+            let q2hi = _mm256_xor_si256(p2hi, p3hi);
+            let q0 = hsum_get(p1lo, p1hi);
+            let q1 = hsum_get(q1lo, q1hi);
+            let q2 = hsum_get(q2lo, q2hi);
+            let q3 = hsum_get(p4lo, p4hi);
+            if c0 == crate::gf128::ONE {
+                acc[0] += q0;
+                acc[1] += q1;
+                acc[2] += q2;
+                acc[3] += q3;
+            } else {
+                acc[0] += crate::gf128::mul(c0, q0);
+                acc[1] += crate::gf128::mul(c0, q1);
+                acc[2] += crate::gf128::mul(c0, q2);
+                acc[3] += crate::gf128::mul(c0, q3);
             }
         }
 
@@ -697,6 +890,20 @@ fn avx512() -> imp512::Avx {
 #[allow(unsafe_code)]
 fn avx2() -> imp256::Avx2 {
     imp256::Avx2
+}
+
+/// The full reduced product pipeline on 4-lane registers, exposed for the
+/// kernel differential benches (the AVX-512 backend must be available).
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+// SAFETY: the caller must have confirmed `avx512f` + `vpclmulqdq` (as
+// `detect()` or the `MAGNETAR_SIMD=avx512` override does).
+#[allow(clippy::undocumented_unsafe_blocks)]
+pub unsafe fn mul_mm512_public(
+    va: std::arch::x86_64::__m512i,
+    vb: std::arch::x86_64::__m512i,
+) -> std::arch::x86_64::__m512i {
+    avx512().mul_mm_public(va, vb)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1287,27 +1494,22 @@ pub fn dot_vv(a: &[Gf128], b: &[Gf128], count: usize) -> Gf128 {
                 // SAFETY: the measured dispatch confirmed the target features.
                 unsafe {
                     use std::arch::x86_64::{
-                        _mm256_extracti128_si256, _mm256_xor_si256, _mm512_extracti64x4_epi64,
                         _mm512_loadu_si512, _mm512_setzero_si512, _mm512_xor_si512,
                     };
-                    let mut vacc = _mm512_setzero_si512();
+                    // Deferred reduction (the Acc256 discipline): the
+                    // unreduced 256-bit halves XOR-accumulate and reduce
+                    // once — bit-identical to the per-element product sum.
+                    let mut vlo = _mm512_setzero_si512();
+                    let mut vhi = _mm512_setzero_si512();
                     for i in 0..n4 {
                         let k = 4 * i;
                         let va = _mm512_loadu_si512(a.as_ptr().add(k).cast());
                         let vb = _mm512_loadu_si512(b.as_ptr().add(k).cast());
-                        let prod = imp512::Avx.mul_mm_public(va, vb);
-                        vacc = _mm512_xor_si512(vacc, prod);
+                        let (tlo, thi) = avx512().mul_mm_unreduced_public(va, vb);
+                        vlo = _mm512_xor_si512(vlo, tlo);
+                        vhi = _mm512_xor_si512(vhi, thi);
                     }
-                    // horizontal reduce 512 -> 256 -> 128
-                    let lo = _mm512_extracti64x4_epi64(vacc, 0);
-                    let hi = _mm512_extracti64x4_epi64(vacc, 1);
-                    let r256 = _mm256_xor_si256(lo, hi);
-                    let lo128 = _mm256_extracti128_si256(r256, 0);
-                    let hi128 = _mm256_extracti128_si256(r256, 1);
-                    use std::arch::x86_64::_mm_xor_si128;
-                    let r128 = _mm_xor_si128(lo128, hi128);
-                    let w = cast128(r128);
-                    acc = Gf128(w[0] as u128 | ((w[1] as u128) << 64));
+                    acc = avx512().hsum_get_public(vlo, vhi);
                 }
             }
             done = 4 * n4;
@@ -1319,22 +1521,19 @@ pub fn dot_vv(a: &[Gf128], b: &[Gf128], count: usize) -> Gf128 {
             // SAFETY: the measured dispatch confirmed the target features.
             unsafe {
                 use std::arch::x86_64::{
-                    _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_setzero_si256,
-                    _mm256_xor_si256, _mm_xor_si128,
+                    _mm256_loadu_si256, _mm256_setzero_si256, _mm256_xor_si256,
                 };
-                let mut vacc = _mm256_setzero_si256();
+                let mut vlo = _mm256_setzero_si256();
+                let mut vhi = _mm256_setzero_si256();
                 for i in 0..n2 {
                     let k = 2 * i;
                     let va = _mm256_loadu_si256(a.as_ptr().add(k).cast());
                     let vb = _mm256_loadu_si256(b.as_ptr().add(k).cast());
-                    let prod = imp256::Avx2.mul_mm_public(va, vb);
-                    vacc = _mm256_xor_si256(vacc, prod);
+                    let (tlo, thi) = avx2().mul_mm_unreduced_public(va, vb);
+                    vlo = _mm256_xor_si256(vlo, tlo);
+                    vhi = _mm256_xor_si256(vhi, thi);
                 }
-                let lo128 = _mm256_extracti128_si256(vacc, 0);
-                let hi128 = _mm256_extracti128_si256(vacc, 1);
-                let r128 = _mm_xor_si128(lo128, hi128);
-                let w = cast128(r128);
-                acc = Gf128(w[0] as u128 | ((w[1] as u128) << 64));
+                acc = avx2().hsum_get_public(vlo, vhi);
             }
             done = 2 * n2;
         }

@@ -141,11 +141,31 @@ impl PcsProfile {
     }
 }
 
-/// A committed table: the codeword tree's root plus layout info.
+/// The **cap height** for a proof with `queries` correlated openings
+/// over a tree of `tree_depth` edges — the cap-not-root commitment,
+/// after MORPS's `optimal_cap_depth` (its `pcs-interface` §2): the
+/// commitment is the interior row of `2^h` subtree-root digests at
+/// height `h = ⌊log₂ queries⌋`, every opening walks only to its
+/// subtree's root (saving `h` sibling digests per query per tree, the
+/// dominant proof-size term at `q ≥ 2`), and no root is computed or
+/// absorbed above the row. The fixed point balances one absorbed row
+/// against `q·h` saved path digests; degenerate trees cap at their
+/// root (`h = 0`, the legacy protocol).
+pub fn cap_height(queries: usize, tree_depth: usize) -> usize {
+    let h = queries.ilog2() as usize;
+    h.min(tree_depth.saturating_sub(1))
+}
+
+/// A committed table: the codeword tree's **cap row** plus layout info
+/// (the cap-not-root commitment — no root is computed or absorbed above
+/// the row; openings walk to the row's entries).
 #[derive(Clone, Debug)]
 pub struct PcsStatement {
-    /// Merkle root of the level-0 codeword (the commitment).
-    pub root: [u8; DIGEST],
+    /// The cap row: the `2^h` subtree-root digests of the level-0
+    /// codeword tree at height `h = cap_height(queries, depth)` (the
+    /// `queries` count comes from the public `PcsParams`, so both sides
+    /// derive the row's shape from public geometry).
+    pub cap: Vec<[u8; DIGEST]>,
     /// Number of table variables.
     pub n: usize,
     /// Extension variables.
@@ -185,14 +205,15 @@ pub struct PathQuery {
 pub struct PcsProof {
     /// Sum-check round messages (degree-2, 3 coefficients each).
     pub rounds: Vec<Vec<Gf128>>,
-    /// Merkle roots of fold levels 1..=n (level 0 root = the commitment).
-    pub level_roots: Vec<[u8; DIGEST]>,
+    /// The cap rows of fold levels 1..=n (level 0's cap = the statement's
+    /// commitment).
+    pub level_caps: Vec<Vec<[u8; DIGEST]>>,
     /// The claimed `T̂(r*)` (equals the tail entry `D_n(0)`).
     pub terminal_claim: Gf128,
     /// Correlated path queries.
     pub queries: Vec<PathQuery>,
     /// The full tail `D_n` in per-group reveals (`w_tail` values each, with
-    /// Merkle paths).
+    /// Merkle paths truncated at the tail tree's cap).
     pub tail: Vec<(Vec<Gf128>, Vec<[u8; DIGEST]>)>,
 }
 
@@ -207,7 +228,9 @@ pub fn commit_table(params: &PcsParams, table: &[Gf128]) -> (Codeword, MerkleTre
         level_width(n, params.k, 0),
     );
     let stmt = PcsStatement {
-        root: tree.root(),
+        cap: tree
+            .cap_row(cap_height(params.queries, tree.depth()))
+            .to_vec(),
         n,
         k: params.k,
         domain: params.domain.clone(),
@@ -305,11 +328,18 @@ pub fn prove_eval(
         ));
         values.push(cw.values.clone());
     }
-    let mut level_roots = Vec::with_capacity(n);
+    let mut level_caps = Vec::with_capacity(n);
+    let mut cap_heights = vec![cap_height(params.queries, trees[0].depth())];
     for (i, tr) in trees.iter().enumerate().skip(1) {
-        let root = tr.root();
-        level_roots.push(root);
-        t.absorb_digest(&format!("pcs-root-{i}"), &root);
+        let h_i = cap_height(params.queries, tr.depth());
+        cap_heights.push(h_i);
+        let cap = tr.cap_row(h_i).to_vec();
+        let mut flat = Vec::with_capacity(cap.len() * DIGEST);
+        for d in &cap {
+            flat.extend_from_slice(d);
+        }
+        t.absorb_bytes(&format!("pcs-cap-{i}"), &flat);
+        level_caps.push(cap);
     }
 
     // ---- 3. Correlated query paths.
@@ -324,7 +354,7 @@ pub fn prove_eval(
     let mut queries = Vec::with_capacity(params.queries);
     for qi in 0..params.queries {
         let pos = t.challenge_index(&format!("pcs-query-{qi}"), base_leaves) as usize;
-        queries.push(build_path_query(&trees, &values, pos));
+        queries.push(build_path_query(&trees, &values, pos, &cap_heights));
     }
 
     // ---- 4. Tail.
@@ -334,23 +364,29 @@ pub fn prove_eval(
     let tail_tree = trees.last().unwrap();
     let tail_vals = values.last().unwrap();
     let w_tail = tail_tree.width();
+    let h_tail = cap_heights[n];
     let tail: Vec<(Vec<Gf128>, Vec<[u8; DIGEST]>)> = (0..tail_vals.len() / w_tail)
         .map(|g| {
-            let (_, path) = tail_tree.open(g * w_tail);
+            let (_, path) = tail_tree.open_capped(g * w_tail, h_tail);
             (tail_vals[g * w_tail..g * w_tail + w_tail].to_vec(), path)
         })
         .collect();
 
     PcsProof {
         rounds,
-        level_roots,
+        level_caps,
         terminal_claim,
         queries,
         tail,
     }
 }
 
-fn build_path_query(trees: &[MerkleTree], values: &[Vec<Gf128>], pos: usize) -> PathQuery {
+fn build_path_query(
+    trees: &[MerkleTree],
+    values: &[Vec<Gf128>],
+    pos: usize,
+    cap_heights: &[usize],
+) -> PathQuery {
     let n = trees.len() - 1;
     let mut levels = Vec::with_capacity(n);
     let mut idx = pos;
@@ -358,11 +394,12 @@ fn build_path_query(trees: &[MerkleTree], values: &[Vec<Gf128>], pos: usize) -> 
         let a_idx = idx & !1usize;
         let b_idx = idx | 1usize;
         let next_idx = idx >> 1;
-        // a and b are adjacent — one leaf group covers both.
+        // a and b are adjacent — one leaf group covers both; each walk
+        // stops at its tree's cap entry.
         let w_i = trees[i].width();
         let g = a_idx / w_i;
-        let (_, a_path) = trees[i].open(a_idx);
-        let (_, c_path) = trees[i + 1].open(next_idx);
+        let (_, a_path) = trees[i].open_capped(a_idx, cap_heights[i]);
+        let (_, c_path) = trees[i + 1].open_capped(next_idx, cap_heights[i + 1]);
         let w_next = trees[i + 1].width();
         let g_next = next_idx / w_next;
         levels.push(LevelOpen {
@@ -392,7 +429,7 @@ pub fn verify_eval(
     if r.len() != n {
         return Err("point length mismatch");
     }
-    if proof.rounds.len() != n || proof.level_roots.len() != n {
+    if proof.rounds.len() != n || proof.level_caps.len() != n {
         return Err("proof shape mismatch");
     }
     if proof.queries.len() != params.queries {
@@ -415,12 +452,33 @@ pub fn verify_eval(
     }
     verifier.finish(&[proof.terminal_claim])?;
     t.absorb_field("pcs-terminal", &[proof.terminal_claim]);
-    // ---- 2. Level roots.
-    for (i, root) in proof.level_roots.iter().enumerate() {
-        t.absorb_digest(&format!("pcs-root-{}", i + 1), root);
-    }
+    // ---- 2. Level caps (the derived commitments; each row's height
+    // comes from public geometry, so the verifier derives it itself).
     let leaves_at = |lvl: usize| -> u64 { 1u64 << (n - lvl + params.k) };
-    // ---- 3. Correlated queries.
+    let level_h = |lvl: usize| -> usize {
+        let w = level_width(n, params.k, lvl);
+        let n_groups = ((leaves_at(lvl) as usize) / w).max(1);
+        let depth = if n_groups == 1 {
+            0
+        } else {
+            n_groups.trailing_zeros() as usize
+        };
+        cap_height(params.queries, depth)
+    };
+    for (i, cap) in proof.level_caps.iter().enumerate() {
+        let h = level_h(i + 1);
+        if cap.len() != 1usize << h {
+            return Err("level cap row shape mismatch");
+        }
+        let mut flat = Vec::with_capacity(cap.len() * DIGEST);
+        for d in cap {
+            flat.extend_from_slice(d);
+        }
+        t.absorb_bytes(&format!("pcs-cap-{}", i + 1), &flat);
+    }
+    // ---- 3. Correlated queries: every walk ends at its tree's cap entry
+    // (the truncated paths bind the revealed groups exactly as the full
+    // root walk did).
     for (qi, q) in proof.queries.iter().enumerate() {
         let pos = t.challenge_index(&format!("pcs-query-{qi}"), leaves_at(0)) as usize;
         if q.levels.len() != n {
@@ -432,10 +490,10 @@ pub fn verify_eval(
             let b_idx = idx | 1usize;
             let next_idx = idx >> 1;
             let dom_i = level_domain(&stmt.domain, i);
-            let expected_root = if i == 0 {
-                stmt.root
+            let expected_cap: &[[u8; DIGEST]] = if i == 0 {
+                &stmt.cap
             } else {
-                proof.level_roots[i - 1]
+                &proof.level_caps[i - 1]
             };
             let w_i = level_width(n, params.k, i);
             if lvl.a_vals.len() != w_i {
@@ -449,18 +507,16 @@ pub fn verify_eval(
                 a_idx,
                 &lvl.a_vals,
             );
-            let ra = MerkleTree::verify_batched(
+            MerkleTree::verify_batched_capped(
                 &dom_i,
                 leaves_at(i) as usize,
                 w_i,
                 a_idx,
                 leaf,
                 &lvl.a_path,
+                expected_cap,
             )
             .map_err(|_| "query path a invalid")?;
-            if ra != expected_root {
-                return Err("query root a mismatch");
-            }
             if lvl.a_vals[a_idx % w_i] != lvl.a {
                 return Err("leaf group does not contain a");
             }
@@ -483,18 +539,16 @@ pub fn verify_eval(
                 next_idx,
                 &lvl.c_vals,
             );
-            let rc = MerkleTree::verify_batched(
+            MerkleTree::verify_batched_capped(
                 &dom_next,
                 leaves_at(i + 1) as usize,
                 w_next,
                 next_idx,
                 leaf,
                 &lvl.c_path,
+                &proof.level_caps[i],
             )
             .map_err(|_| "query path c invalid")?;
-            if rc != proof.level_roots[i] {
-                return Err("query root c mismatch");
-            }
             if lvl.c_vals[next_idx % w_next] != lvl.c {
                 return Err("leaf group does not contain c");
             }
@@ -506,17 +560,17 @@ pub fn verify_eval(
             idx = next_idx;
         }
     }
-    // ---- 4. Tail.
+    // ---- 4. Tail (each reveal walks to the tail tree's cap entry).
     let tail_dom = level_domain(&stmt.domain, n);
     let w_tail = level_width(n, params.k, n);
     let n_tail_groups = (1usize << params.k) / w_tail;
     if n_tail_groups == 0 || !(1usize << params.k).is_multiple_of(w_tail) {
         return Err("bad tail geometry");
     }
-    let tail_expected_root = if n == 0 {
-        stmt.root
+    let tail_expected_cap: &[[u8; DIGEST]] = if n == 0 {
+        &stmt.cap
     } else {
-        proof.level_roots[n - 1]
+        &proof.level_caps[n - 1]
     };
     if proof.tail.len() != n_tail_groups {
         return Err("tail length mismatch");
@@ -532,18 +586,16 @@ pub fn verify_eval(
             g * w_tail,
             vals,
         );
-        let root = MerkleTree::verify_batched(
+        MerkleTree::verify_batched_capped(
             &tail_dom,
             1usize << params.k,
             w_tail,
             g * w_tail,
             leaf,
             path,
+            tail_expected_cap,
         )
         .map_err(|_| "tail path invalid")?;
-        if root != tail_expected_root {
-            return Err("tail root mismatch");
-        }
     }
     if proof.tail[0].0[0] != proof.terminal_claim {
         return Err("tail terminal entry mismatch");
@@ -636,12 +688,14 @@ mod tests {
         let mut tv = base();
         assert!(verify_eval(&stmt, &params, &r, y, &p, &mut tv).is_err());
 
-        // Tampered level root.
+        // Tampered level cap entry.
         let mut p = proof.clone();
-        if !p.level_roots.is_empty() {
-            p.level_roots[0][0] ^= 0xFF;
-            let mut tv = base();
-            assert!(verify_eval(&stmt, &params, &r, y, &p, &mut tv).is_err());
+        if let Some(cap0) = p.level_caps.first_mut() {
+            if !cap0.is_empty() {
+                cap0[0][0] ^= 0xFF;
+                let mut tv = base();
+                assert!(verify_eval(&stmt, &params, &r, y, &p, &mut tv).is_err());
+            }
         }
     }
 }

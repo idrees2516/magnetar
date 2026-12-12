@@ -254,9 +254,11 @@ fn count_fields_proof(proof: &Proof) -> (usize, Vec<(String, usize)>) {
 }
 
 fn ring_fields(r: &magnetar_pcs::ring::RingProof) -> usize {
-    // The partials, level roots, the terminal claim, the query levels,
-    // and the tail with paths.
-    let mut n = r.partials.len() + r.level_roots.len() * (32 / 16) + 1;
+    // The partials, the level cap rows, the terminal claim, the query
+    // levels, and the tail with paths (the capped walks).
+    let mut n = r.partials.len()
+        + r.level_caps.iter().map(|c| c.len()).sum::<usize>() * (32 / 16)
+        + 1;
     for q in &r.queries {
         for lv in &q.levels {
             // the batched group format: a/b/c scalars + the two group

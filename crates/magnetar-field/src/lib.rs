@@ -35,7 +35,7 @@ mod pack;
 pub mod parallel;
 
 pub use eq::{eq_build_fused, eq_build_fused_into, eq_char2, eq_table, EqBits};
-pub use gf128::{inv, is_bit, mul, mul_bit, pow, square, Gf128, ONE, ZERO};
+pub use gf128::{inv, is_bit, mul, mul_bit, pow, square, Acc256, Gf128, ONE, ZERO};
 pub use multilinear::{bind_var, eval_mle, fold_pairs, Multilinear};
 pub use pack::{
     c_fold_table, eq_coefficients, pack_bits, pack_bytes_le, pack_table, phi_c, unpack_bits,

@@ -871,7 +871,7 @@ mod tests {
     fn clone_pcs(p: &PcsProof) -> PcsProof {
         PcsProof {
             rounds: p.rounds.clone(),
-            level_roots: p.level_roots.clone(),
+            level_caps: p.level_caps.clone(),
             terminal_claim: p.terminal_claim,
             queries: p.queries.clone(),
             tail: p.tail.clone(),

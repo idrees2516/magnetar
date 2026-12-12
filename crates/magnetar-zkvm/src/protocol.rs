@@ -244,8 +244,10 @@ pub struct InnerProof {
 /// The end-to-end proof.
 #[derive(Clone)]
 pub struct Proof {
-    /// The Mosaic commitment root.
-    pub commitment_root: [u8; 32],
+    /// The Mosaic commitment's cap row (the cap-not-root discipline —
+    /// the `2^h` subtree-root digests the transcript binds; no root is
+    /// computed or absorbed above the row).
+    pub commitment_cap: Vec<[u8; 32]>,
     pub pcs_n: usize,
     pub pcs_k: usize,
     pub pcs_domain: String,
@@ -1553,7 +1555,11 @@ pub fn prove_with_wrap(
             &pub_in.output.to_le_bytes(),
         ],
     );
-    t.absorb_digest("cm-g", &commitment.stmt.root);
+    let mut cap_flat = Vec::with_capacity(commitment.stmt.cap.len() * 32);
+    for d in &commitment.stmt.cap {
+        cap_flat.extend_from_slice(d);
+    }
+    t.absorb_bytes("cm-g", &cap_flat);
     assert!(
         trace.final_state.halted,
         "the execution must halt within the trace bound"
@@ -1574,7 +1580,7 @@ pub fn prove_with_wrap(
     );
     drop(_pt_mosaic);
     Proof {
-        commitment_root: commitment.stmt.root,
+        commitment_cap: commitment.stmt.cap.clone(),
         pcs_n: commitment.stmt.n,
         pcs_k: commitment.stmt.k,
         pcs_domain: commitment.stmt.domain,
@@ -2320,10 +2326,14 @@ pub fn verify(vk: &VerifyingKey, pub_in: &PublicInput, proof: &Proof) -> Result<
             &pub_in.output.to_le_bytes(),
         ],
     );
-    t.absorb_digest("cm-g", &proof.commitment_root);
+    let mut cap_flat = Vec::with_capacity(proof.commitment_cap.len() * 32);
+    for d in &proof.commitment_cap {
+        cap_flat.extend_from_slice(d);
+    }
+    t.absorb_bytes("cm-g", &cap_flat);
     let mosaic_claims = verify_inner(vk, pub_in, None, &proof.inner, None, &mut t)?;
     let cm_stmt = magnetar_pcs::PcsStatement {
-        root: proof.commitment_root,
+        cap: proof.commitment_cap.clone(),
         n: proof.pcs_n,
         k: proof.pcs_k,
         domain: proof.pcs_domain.clone(),
@@ -2571,7 +2581,7 @@ mod tests {
             let ring = |r: &magnetar_pcs::RingProof| -> usize {
                 let mut n = r.rounds.iter().map(|m| m.len() * 16).sum::<usize>();
                 n += r.partials.len() * 16;
-                n += r.level_roots.len() * 32;
+                n += r.level_caps.iter().map(|c| c.len()).sum::<usize>() * 32;
                 for q in &r.queries {
                     n += q.levels.len() * 3 * (16 + 32);
                 }
@@ -2629,7 +2639,7 @@ mod tests {
         // A tampered deep root breaks the ring switch.
         let mut p = wrapped.clone();
         if let Some(w) = p.mosaic.wrap.as_mut() {
-            w.deep.root[0] ^= 0xff;
+            w.deep.cap[0][0] ^= 0xff;
         }
         assert!(verify(&vk, &pub_in, &p).is_err());
         // A tampered deep ring round breaks the round check.
@@ -2851,7 +2861,7 @@ mod tests {
         assert!(verify(&vk, &pub_in, &p).is_err(), "tampered selector");
         // 12. The commitment root.
         let mut p = proof.clone();
-        p.commitment_root[0] ^= 0xFF;
+        p.commitment_cap[0][0] ^= 0xFF;
         assert!(verify(&vk, &pub_in, &p).is_err(), "tampered commitment");
         // 13. The RAM write-value claim.
         let mut p = proof.clone();
@@ -2934,7 +2944,11 @@ mod cross_step_tests {
             ],
         );
         let commitment = commit_mosaic(&pk.pcs, &pk.mosaic, &tables);
-        t.absorb_digest("cm-g", &commitment.stmt.root);
+        let mut cap_flat = Vec::with_capacity(commitment.stmt.cap.len() * 32);
+    for d in &commitment.stmt.cap {
+        cap_flat.extend_from_slice(d);
+    }
+    t.absorb_bytes("cm-g", &cap_flat);
         let (inner, mosaic_claims) = prove_inner(&pk, &pub_in, None, &trace, &wd, None, &mut t);
         let _pt_mosaic = PhaseTimer::new("7-mosaic-discharge");
         let mosaic_proof = prove_mosaic_opt(
@@ -2948,7 +2962,7 @@ mod cross_step_tests {
         );
         drop(_pt_mosaic);
         let proof = Proof {
-            commitment_root: commitment.stmt.root,
+            commitment_cap: commitment.stmt.cap.clone(),
             pcs_n: commitment.stmt.n,
             pcs_k: commitment.stmt.k,
             pcs_domain: commitment.stmt.domain,

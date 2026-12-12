@@ -129,25 +129,34 @@ fn insert_bit(k: usize, var: usize, bit: bool) -> usize {
 
 /// Parallel element-wise product, XOR-reduced (R1): `Σ_i mul(a[i], b[i])`.
 /// Order-independent — bit-identical to the sequential dot product.
+///
+/// The chunks run the deferred-reduction accumulator
+/// ([`crate::Acc256`]): the unreduced 256-bit products XOR-accumulate and
+/// reduce once per chunk (reduction is F₂-linear, so the folded value is
+/// exactly the XOR-sum of the individually reduced products).
 pub fn par_dot_xor(a: &[Gf128], b: &[Gf128]) -> Gf128 {
     debug_assert_eq!(a.len(), b.len());
-    let mut acc = Gf128(0);
     if a.len() < PAR_THRESHOLD {
+        let mut acc = crate::gf128::Acc256::zero();
         for i in 0..a.len() {
-            acc += mul(a[i], b[i]);
+            acc.mac(a[i], b[i]);
         }
-        return acc;
+        return acc.get();
     }
     a.par_chunks(PAR_CHUNK)
         .zip(b.par_chunks(PAR_CHUNK))
         .map(|(x, y)| {
-            let mut s = Gf128(0);
+            let mut s = crate::gf128::Acc256::zero();
             for i in 0..x.len() {
-                s += mul(x[i], y[i]);
+                s.mac(x[i], y[i]);
             }
             s
         })
-        .sum::<Gf128>()
+        .reduce(crate::gf128::Acc256::zero, |mut a, b| {
+            a.xor_into(b);
+            a
+        })
+        .get()
 }
 
 /// Parallel fold of a **bit-valued** table (the small-value setting):
